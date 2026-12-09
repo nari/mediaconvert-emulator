@@ -10,7 +10,8 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { FLOCI_URL, aws, generateFixtures, jobSettings, s3, setupBucket, waitForJob } from './helpers.ts';
 
 // E2E: S3 アップロード → Probe → CreateJob → 変換 → S3 保存 → EventBridge ルール経由で SQS に COMPLETE が届く
-let stop: () => Promise<void>;
+// MEDIACONVERT_URL があればそのエミュレータ（配布する Docker イメージ）を、なければ src をプロセス内で起動して検証する
+let stop: (() => Promise<void>) | undefined;
 let fixtures: Awaited<ReturnType<typeof generateFixtures>>;
 let mcEndpoint: string;
 
@@ -22,6 +23,10 @@ beforeAll(async () => {
   process.env.LOG_LEVEL = 'warn';
   process.env.WORK_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'mce-work-'));
   fixtures = await generateFixtures();
+  if (process.env.MEDIACONVERT_URL) {
+    mcEndpoint = process.env.MEDIACONVERT_URL;
+    return;
+  }
   const { start } = await import('../../src/index.ts');
   const emu = await start();
   stop = emu.stop;

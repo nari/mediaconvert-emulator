@@ -116,6 +116,58 @@ describe('CreateJob / GetJob', () => {
     });
   });
 
+  it('変換設定が出力ファイルに反映される', async () => {
+    const h264 = (extra: Record<string, unknown> = {}) => ({ Codec: 'H_264' as const, H264Settings: { RateControlMode: 'QVBR' as const, MaxBitrate: 1_000_000, ...extra } });
+    const aac = (CodingMode: string, SampleRate: number) => [{ CodecSettings: { Codec: 'AAC' as const, AacSettings: { Bitrate: 64000, CodingMode, SampleRate } } }];
+    const container = { Container: 'MP4' as const };
+    const req = jobSettings(bucket, 'sample.mp4');
+    req.Settings.OutputGroups[0].Outputs = [
+      // 16:9 の入力を正方形に: DEFAULT はレターボックス（縦横比を保って余白を足す）
+      { NameModifier: '_box', ContainerSettings: container, VideoDescription: { Width: 480, Height: 480, CodecSettings: h264() } },
+      { NameModifier: '_stretch', ContainerSettings: container, VideoDescription: { Width: 320, Height: 320, ScalingBehavior: 'STRETCH_TO_OUTPUT', CodecSettings: h264() } },
+      {
+        NameModifier: '_cbr', ContainerSettings: container,
+        VideoDescription: {
+          Height: 240,
+          CodecSettings: { Codec: 'H_264' as const, H264Settings: { RateControlMode: 'CBR' as const, Bitrate: 400_000, FramerateControl: 'SPECIFIED', FramerateNumerator: 15, FramerateDenominator: 1 } },
+        },
+        AudioDescriptions: aac('CODING_MODE_1_0', 44100),
+      },
+      { NameModifier: '_audio', ContainerSettings: container, AudioDescriptions: aac('CODING_MODE_2_0', 48000) },
+    ] as never;
+    const { Job: created } = await mc.send(new CreateJobCommand(req));
+    const job = await waitForJob(mc, created!.Id!);
+    expect(job.Status).toBe('COMPLETE');
+
+    const probe = async (name: string) => {
+      const obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: `outputs/sample${name}.mp4` }));
+      const file = path.join(fixtures.dir, `out${name}.mp4`);
+      await fs.writeFile(file, await obj.Body!.transformToByteArray());
+      const meta = await ffprobe(file);
+      const by = (t: string) => meta.streams.find((s: { codec_type: string }) => s.codec_type === t);
+      return { meta, video: by('video'), audio: by('audio') };
+    };
+
+    const box = await probe('_box');
+    expect(box.video).toMatchObject({ codec_name: 'h264', width: 480, height: 480, sample_aspect_ratio: '1:1' });
+    expect(box.audio).toBeUndefined(); // AudioDescriptions なしの出力は映像のみ
+
+    const stretch = await probe('_stretch');
+    expect(stretch.video).toMatchObject({ width: 320, height: 320, sample_aspect_ratio: '1:1' });
+
+    const cbr = await probe('_cbr');
+    expect(cbr.video).toMatchObject({ width: 426, height: 240, r_frame_rate: '15/1' }); // 高さだけ指定は縦横比維持（偶数に丸め）
+    expect(cbr.audio).toMatchObject({ codec_name: 'aac', channels: 1, sample_rate: '44100' });
+    // CBR はおおむね指定ビットレートに収まる（短尺なので幅を持たせる）
+    expect(Number(cbr.video.bit_rate)).toBeGreaterThan(400_000 * 0.5);
+    expect(Number(cbr.video.bit_rate)).toBeLessThan(400_000 * 1.5);
+
+    const audio = await probe('_audio');
+    expect(audio.video).toBeUndefined();
+    expect(audio.audio).toMatchObject({ codec_name: 'aac', channels: 2, sample_rate: '48000' });
+    expect(Number(audio.meta.format.duration)).toBeCloseTo(2, 0);
+  });
+
   it('音声のない動画は音声を省いて COMPLETE（警告付き）', async () => {
     const { Job: created } = await mc.send(new CreateJobCommand(jobSettings(bucket, 'video-only.mp4')));
     const job = await waitForJob(mc, created!.Id!);

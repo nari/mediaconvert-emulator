@@ -217,7 +217,7 @@ npm start                      # needs ffmpeg/ffprobe on PATH
 | Integration + E2E | `npm run test:docker` | Docker (runs the tests in a container with FFmpeg and Floci) |
 | Integration + E2E (host) | `FLOCI_URL=http://localhost:4566 npm run test:integration` | ffmpeg on PATH, a running Floci |
 
-Integration tests call the emulator through `@aws-sdk/client-mediaconvert`. EventBridge calls are captured by a stub server. The E2E test uploads a video to S3, runs Probe and CreateJob, verifies the output, and receives the `COMPLETE` event through an EventBridge rule and an SQS queue in Floci. All test media is generated with FFmpeg (`testsrc2`, `sine`).
+Integration tests call the emulator through `@aws-sdk/client-mediaconvert`. EventBridge calls are captured by a stub server. The E2E test uploads a video to S3, runs Probe and CreateJob, verifies the output, and receives the `COMPLETE` event through an EventBridge rule and an SQS queue in Floci. With `npm run test:docker` the E2E test runs against the built runtime image, so it checks the image that is shipped. All test media is generated with FFmpeg (`testsrc2`, `sine`).
 
 ## Releasing
 

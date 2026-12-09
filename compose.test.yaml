@@ -1,12 +1,24 @@
 # 結合テスト・E2E をコンテナ内で実行する（ホストに ffmpeg 不要）: npm run test:docker
+# E2E は配布するランタイムイメージ（emulator）に対して実行する
 services:
   floci:
     image: floci/floci:latest
+  emulator:
+    build:
+      context: .
+      target: runtime
+    environment:
+      AWS_ENDPOINT_URL: http://floci:4566
+      EVENTBRIDGE_ENABLED: "true"
+    depends_on:
+      - floci
   test:
     build:
       context: .
       target: test
     environment:
       FLOCI_URL: http://floci:4566
+      MEDIACONVERT_URL: http://emulator:8080
     depends_on:
-      - floci
+      emulator:
+        condition: service_healthy
