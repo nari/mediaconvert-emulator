@@ -1,0 +1,28 @@
+# 使用例: Floci（S3 / EventBridge）と MediaConvert Emulator を並べて起動する
+#   docker compose up -d
+# アプリ側は MediaConvert だけをエミュレータへ、それ以外を Floci へ向ける:
+#   AWS_ENDPOINT_URL=http://localhost:4566
+#   AWS_ENDPOINT_URL_MEDIACONVERT=http://localhost:8080
+services:
+  floci:
+    image: floci/floci:latest
+    ports:
+      - "127.0.0.1:4566:4566"
+
+  mediaconvert:
+    image: ${MEDIACONVERT_EMULATOR_IMAGE:-mediaconvert-emulator:local}
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://floci:4566
+      S3_FORCE_PATH_STYLE: "true"
+      EVENTBRIDGE_ENABLED: "true"
+      MAX_CONCURRENT_JOBS: "2"
+      JOB_TIMEOUT_SECONDS: "600"
+    depends_on:
+      - floci
+    # FFmpeg が開発マシンの資源を使い切らないよう制限する
+    cpus: 2
+    mem_limit: 2g

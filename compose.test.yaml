@@ -1,0 +1,12 @@
+# 結合テスト・E2E をコンテナ内で実行する（ホストに ffmpeg 不要）: npm run test:docker
+services:
+  floci:
+    image: floci/floci:latest
+  test:
+    build:
+      context: .
+      target: test
+    environment:
+      FLOCI_URL: http://floci:4566
+    depends_on:
+      - floci
