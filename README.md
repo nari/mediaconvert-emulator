@@ -53,7 +53,23 @@ services:
     mem_limit: 2g
 ```
 
-See [`compose.yaml`](compose.yaml) for a version that builds the image from source.
+### Use from another project
+
+Include this repository's [`compose.yaml`](compose.yaml) from your project's `compose.yaml`. Docker Compose fetches it from GitHub; pin a tag:
+
+```yaml
+include:
+  - https://github.com/nari/mediaconvert-emulator.git#v0.1.1:compose.yaml
+
+services:
+  app:
+    build: .
+    environment:
+      AWS_ENDPOINT_URL: http://floci:4566
+      AWS_ENDPOINT_URL_MEDIACONVERT: http://mediaconvert:8080
+```
+
+This starts `floci` and `mediaconvert` next to your services. From the host they listen on `127.0.0.1:4566` and `127.0.0.1:8080`; set `FLOCI_PORT` / `MEDIACONVERT_PORT` to change them. Set `MEDIACONVERT_EMULATOR_IMAGE` to use another image tag. Remote includes need a recent Docker Compose (tested with v5.7).
 
 ## AWS SDK Usage
 

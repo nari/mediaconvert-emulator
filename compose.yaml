@@ -1,19 +1,23 @@
-# 使用例: Floci（S3 / EventBridge）と MediaConvert Emulator を並べて起動する
+# Floci（S3 / EventBridge / SQS）と MediaConvert Emulator を並べて起動する
 #   docker compose up -d
+# 他のプロジェクトからは compose.yaml に次を書くだけで取り込める（タグ部分で版を固定する）:
+#   include:
+#     - https://github.com/nari/mediaconvert-emulator.git#v0.1.1:compose.yaml
 # アプリ側は MediaConvert だけをエミュレータへ、それ以外を Floci へ向ける:
 #   AWS_ENDPOINT_URL=http://localhost:4566
 #   AWS_ENDPOINT_URL_MEDIACONVERT=http://localhost:8080
+# ソースからビルドしたイメージを試すとき:
+#   docker build -t mediaconvert-emulator:local . && MEDIACONVERT_EMULATOR_IMAGE=mediaconvert-emulator:local docker compose up -d
 services:
   floci:
     image: floci/floci:latest
     ports:
-      - "127.0.0.1:4566:4566"
+      - "127.0.0.1:${FLOCI_PORT:-4566}:4566"
 
   mediaconvert:
-    image: ${MEDIACONVERT_EMULATOR_IMAGE:-mediaconvert-emulator:local}
-    build: .
+    image: ${MEDIACONVERT_EMULATOR_IMAGE:-naridocker/mediaconvert-emulator:latest}
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${MEDIACONVERT_PORT:-8080}:8080"
     environment:
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://floci:4566
