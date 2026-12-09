@@ -26,7 +26,7 @@ It does **not** try to be a full clone of MediaConvert. It covers the subset tha
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   -e AWS_ENDPOINT_URL=http://host.docker.internal:4566 \
-  <dockerhub-user>/mediaconvert-emulator:latest
+  naridocker/mediaconvert-emulator:latest
 ```
 
 The emulator needs an S3-compatible endpoint for input and output files. The easiest way is Docker Compose with [Floci](https://github.com/floci-io/floci), which provides S3, EventBridge and SQS.
@@ -41,7 +41,7 @@ services:
       - "127.0.0.1:4566:4566"
 
   mediaconvert:
-    image: <dockerhub-user>/mediaconvert-emulator:latest
+    image: naridocker/mediaconvert-emulator:latest
     ports:
       - "127.0.0.1:8080:8080"
     environment:
