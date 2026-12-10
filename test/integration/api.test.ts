@@ -160,7 +160,7 @@ describe('CreateJob / GetJob', () => {
     expect(stretch.video).toMatchObject({ width: 320, height: 320, sample_aspect_ratio: '1:1' });
 
     const cbr = await probe('_cbr');
-    expect(cbr.video).toMatchObject({ width: 426, height: 240, r_frame_rate: '15/1' }); // 高さだけ指定は縦横比維持（偶数に丸め）
+    expect(cbr.video).toMatchObject({ width: 428, height: 240, r_frame_rate: '15/1' }); // 高さだけ指定は縦横比維持（偶数に丸め）
     expect(cbr.audio).toMatchObject({ codec_name: 'aac', channels: 1, sample_rate: '44100' });
     // CBR はおおむね指定ビットレートに収まる（短尺なので幅を持たせる）
     expect(Number(cbr.video.bit_rate)).toBeGreaterThan(400_000 * 0.5);

@@ -112,7 +112,7 @@ export class JobManager {
     };
     for (const k of ['priority', 'statusUpdateInterval', 'billingTagsSource', 'accelerationSettings', 'simulateReservedQueue'] as const) {
       const v = (body as Record<string, unknown>)[k];
-      if (v !== undefined) job[k] = v;
+      if (v != null) job[k] = v;
     }
     this.records.set(id, { job, plan, ctrl: new AbortController() });
     if (token) this.tokens.set(token, { id, at: Date.now() });
@@ -179,7 +179,13 @@ export class JobManager {
 
   private pump() {
     while (!this.shuttingDown && this.running < this.config.maxConcurrentJobs && this.queue.length) {
-      const rec = this.records.get(this.queue.shift()!)!;
+      let next = 0;
+      for (let i = 1; i < this.queue.length; i++) {
+        const priority = Number(this.records.get(this.queue[i])!.job.priority);
+        const current = Number(this.records.get(this.queue[next])!.job.priority);
+        if (priority > current) next = i;
+      }
+      const rec = this.records.get(this.queue.splice(next, 1)[0])!;
       // キューから外すと同時に PROGRESSING にし、SUBMITTED なのにキューにいない瞬間を作らない
       transition(rec.job, 'PROGRESSING');
       rec.job.timing.startTime = now();

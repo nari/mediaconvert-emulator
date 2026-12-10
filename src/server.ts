@@ -23,6 +23,13 @@ const OPERATIONS: Record<string, string> = {
 
 export function buildServer(config: Config, s3: S3Client) {
   const app = Fastify({ logger: { level: config.logLevel }, bodyLimit: 1024 * 1024, genReqId: () => crypto.randomUUID() });
+  const jsonParser = app.getDefaultJsonParser('error', 'error');
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    // body のない操作に application/json が付いた要求も受け付ける
+    if (body === '') done(null, undefined);
+    else jsonParser(req, body as string, done);
+  });
   const jobs = new JobManager(config, s3, createEmitter(config, app.log), app.log);
 
   app.addHook('onRequest', async (req, reply) => {

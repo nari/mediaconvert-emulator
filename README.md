@@ -110,7 +110,7 @@ Include this repository's `compose.yaml` and pin a release tag:
 
 ```yaml
 include:
-  - https://github.com/nari/mediaconvert-emulator.git#v0.2.0:compose.yaml
+  - https://github.com/nari/mediaconvert-emulator.git#v0.3.1:compose.yaml
 
 services:
   app:
@@ -156,7 +156,7 @@ The emulator always uses the credentials `test` / `test` and path-style S3 URLs.
 
 | Operation | Notes |
 |---|---|
-| `CreateJob` | Returns `201` with the job in `SUBMITTED` state. `clientRequestToken` makes retries idempotent for 60 seconds. |
+| `CreateJob` | Returns `201` with the job in `SUBMITTED` state. `clientRequestToken` makes retries idempotent for 60 seconds. Waiting jobs run by descending `priority`, then submission order. |
 | `GetJob`, `ListJobs` | `ListJobs` supports `maxResults`, `nextToken`, `order`, `status` and `queue` |
 | `CancelJob` | Cancels a `SUBMITTED` or `PROGRESSING` job. Does nothing to a finished one, like AWS. |
 | `Probe` | `s3://` URLs only, up to 10 files |
@@ -172,23 +172,27 @@ A job has exactly one input and one or more file group outputs (`FILE_GROUP_SETT
 | Setting | Supported values |
 |---|---|
 | `inputs[].fileInput` | `s3://bucket/key` |
-| `inputs[].audioSelectors` | Default selection, or `selectorType: TRACK` with a single track |
+| `inputs[].audioSelectors` | Default selection, or `selectorType: TRACK` with a single track in `tracks` (the first audio track if omitted). `tracks` requires `selectorType`. Tracks are numbered among the audio tracks only, so `[1]` is the first audio track. |
+| `inputs[].videoSelector.rotate` | `DEGREE_0` (default), `DEGREES_90`, `DEGREES_180`, `DEGREES_270`, `AUTO`. As on AWS, rotation metadata in the input is ignored unless you set `AUTO`. |
 | `fileGroupSettings.destination` | `s3://bucket/prefix/` or `s3://bucket/prefix/basename` |
 | `outputs[].nameModifier`, `extension` | Plain strings (format identifiers such as `$dt$` are not supported) |
 | `containerSettings.container` | `MP4` |
-| `videoDescription.width`, `height` | Yes. Set one side to keep the aspect ratio. |
+| `containerSettings.mp4Settings.moovPlacement` | `PROGRESSIVE_DOWNLOAD` (default, fast start), `NORMAL` |
+| `videoDescription.width`, `height` | Yes. Set one side to keep the aspect ratio. As on AWS, the output keeps the pixel aspect ratio of the input. |
 | `videoDescription.scalingBehavior` | `DEFAULT` (fit with padding), `STRETCH_TO_OUTPUT` |
 | `codecSettings.codec` | `H_264` |
 | `h264Settings.rateControlMode` | `CBR`, `VBR` (`bitrate`, `maxBitrate`, `hrdBufferSize`), `QVBR` (approximated) |
-| `h264Settings.codecProfile`, `codecLevel` | `BASELINE`, `MAIN`, `HIGH`; `AUTO`, `LEVEL_1` … `LEVEL_5_2` |
+| `h264Settings.codecProfile`, `codecLevel` | `BASELINE` (requires `entropyEncoding: CAVLC` and `numberBFramesBetweenReferenceFrames`), `MAIN`, `HIGH`; `AUTO`, `LEVEL_1` … `LEVEL_5_2` |
+| `h264Settings.entropyEncoding` | `CABAC`, `CAVLC` |
 | `h264Settings.framerateControl` | `INITIALIZE_FROM_SOURCE`, `SPECIFIED` (`framerateNumerator`, `framerateDenominator`) |
-| `h264Settings.gopSize`, `gopSizeUnits` | `FRAMES`, `SECONDS`, `AUTO` |
+| `h264Settings.gopSize`, `gopSizeUnits` | `FRAMES` (default when `gopSize` is set), `SECONDS`, or `AUTO` without `gopSize` |
+| `h264Settings.interlaceMode` | `PROGRESSIVE`. As on AWS, interlaced inputs are not deinterlaced. When they are scaled, AWS keeps the fields apart but the emulator does not. |
 | `h264Settings.numberBFramesBetweenReferenceFrames`, `numberReferenceFrames` | Yes |
-| `audioDescriptions[]` | At most one per output. `AAC` with `bitrate`, `sampleRate`, `codingMode` (`1_0`, `2_0`, `5_1`, `AUTO`). |
+| `audioDescriptions[]` | At most one per output. `AAC` with `bitrate`, `sampleRate`, `codingMode` (`1_0`, `2_0`, `5_1`, `AUTO`) and `languageCode` fallback. |
 
-**Everything else.** Job JSON exported from the AWS console contains many fields that only tune quality or repeat defaults (`sceneChangeDetect`, `adaptiveQuantization`, `afdSignaling: NONE`, …). The emulator accepts these and lists them in `job.messages.info`. A field that would change the output, such as `afdSignaling: AUTO`, is rejected with a `BadRequestException` that lists every unsupported path. Approximations are listed in `job.messages.warning`.
+**Everything else.** Job JSON exported from the AWS console contains many fields that only tune quality or repeat defaults (`sceneChangeDetect`, `adaptiveQuantization`, `afdSignaling: NONE`, …). The emulator accepts these and lists them in `job.messages.info`. The same goes for fine-grained encoder hints it cannot follow: `slices`, `gopClosedCadence`, `gopBReference`, `minIInterval`, `dynamicSubGop`, `repeatPps`, `hrdBufferInitialFillPercentage`, `hrdBufferFinalFillPercentage`, `cslgAtom`, and `framerateConversionAlgorithm` `INTERPOLATE` / `FRAMEFORMER`. Any other field that would change the output, such as `afdSignaling: AUTO`, is rejected with a `BadRequestException` that lists every unsupported path. Approximations are listed in `job.messages.warning`.
 
-Not supported: HLS, DASH, CMAF and MSS outputs, codecs other than H.264 and AAC, captions, DRM, image inserter, preprocessors, multiple inputs, clipping, queues, presets, job templates and tags.
+Not supported: HLS, DASH, CMAF and MSS outputs, codecs other than H.264 and AAC, captions, DRM, image inserter, preprocessors, multiple inputs, clipping, queues, presets, job templates, tags, `jobsQueries`, search, certificates, policy, versions and resource shares.
 
 ## Differences from AWS
 
@@ -203,6 +207,10 @@ Response shapes are checked against the official AWS model in every test run. In
 - `messages.info` and `messages.warning` hold emulator-specific notes about the settings.
 - Jobs are kept in memory only. They are never removed, and they are lost on restart. Running jobs fail with error `1999` on shutdown.
 
+**HTTP**
+
+- CORS preflight (`OPTIONS`) is not supported, so arbitrary websites cannot call the local API from a browser.
+
 **Transcoding**
 
 - QVBR is approximated with x264 CRF (`crf = 37 − 2 × qualityLevel`, capped at `maxBitrate`). Quality and bitrate differ from AWS, and no output is bit-exact.
@@ -212,7 +220,7 @@ Response shapes are checked against the official AWS model in every test run. In
 
 **Probe**
 
-- `codecMetadata` is returned for H.264 and HEVC only. `hdrMetadata`, `rotation` and `startTimecode` are not returned.
+- `codecMetadata` is returned for H.264 and HEVC only. `hdrMetadata` and `startTimecode` are not returned.
 
 **Events**
 

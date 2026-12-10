@@ -414,6 +414,30 @@ SDK は未知のキーを無視し、欠けたキーも `undefined` として通
 | 入力ファイルなし | `1404`。ロールに `s3:ListBucket` がないと S3 が 403 を返すので `1401` |
 | イベント | `PROGRESSING` → `INPUT_INFORMATION` → `NEW_WARNING`（警告ごと） → `COMPLETE`。`CANCELED` は変換中のキャンセルでだけ届いた（SUBMITTED 中の取り消しでは届かなかった） |
 
+### 6.3 API リファレンスとの照合（2026-12-10 実施）
+
+[API リファレンス](https://docs.aws.amazon.com/pdfs/mediaconvert/latest/apireference/mediaconvert-api.pdf)と照合し、次を合わせました。その後、実機（ap-northeast-1）に約 80 件のジョブを流して確かめました。仕様の文面と実機が違う点は実機に合わせています。
+
+| 項目 | 挙動 |
+|---|---|
+| `AudioSelector.tracks` | 音声トラックだけを数える。全トラックを数えるのは `selectorType: STREAM`。`selectorType` なしの `tracks` は `400`、`TRACK` で `tracks` を省略すると最初の音声（いずれも実機で確認） |
+| `VideoSelector.rotate` | 既定では、回転メタデータがあっても回転せず、メタデータも引き継がない。`AUTO` は 90 度単位から 1 度以内のときだけ従う（実機で確認） |
+| `H264Settings.interlaceMode` | `PROGRESSIVE` でも、実機はデインターレースしない（櫛状の縞が残り、フラグだけプログレッシブになる）。する場合は `videoPreprocessors.deinterlacer` が要る（未対応） |
+| 画素比（SAR） | 幅と高さの指定や `STRETCH_TO_OUTPUT` に関わらず、実機は入力の SAR を引き継ぐ。90 度回すと逆数になる。余白は SAR を無視したピクセル比で決まる |
+| 片側だけの解像度 | 実機は残りの辺を四捨五入してから偶数に切り上げる（12 通りで確認） |
+| `H264Settings.gopSizeUnits` | 実機では、`gopSize` だけなら `FRAMES`。`AUTO` と `gopSize` の併用と、`gopSize: 0` は `400` |
+| `CreateJobRequest.priority` | 整数 `-50..50`。待機中は値が高い順、同値なら投入順に開始する |
+| `H264Settings.entropyEncoding` | `CABAC` / `CAVLC` を libx264 の `-coder` に変換する |
+| `Mp4Settings.moovPlacement` | 省略時と `PROGRESSIVE_DOWNLOAD` は MOOV を先頭にし、`NORMAL` は末尾にする |
+| `AudioDescription.languageCode` | `FOLLOW_INPUT` では入力の言語がない場合だけ、指定した ISO 639-2 コードを出力に設定する。実機は `und` も入力の言語として扱い、置き換えない |
+| `AacSettings.codingMode: CODING_MODE_AUTO` | 実機は 1 ch の入力を 2.0、2 / 6 ch はそのまま出力し、3 / 8 ch は `1040`（メッセージに「1、2、6 ch だけ」とあるので、ほかのチャンネル数も `1040` にする） |
+| `H264Settings.codecProfile: BASELINE` | 実機は `entropyEncoding: CAVLC` と `numberBFramesBetweenReferenceFrames` の指定がないと `400` |
+| Probe の `fieldOrder` / `rotation` | 実機はインターレースの H.264 でも `fieldOrder` を返さない。`rotation` は時計回りの角度 |
+| Probe の `chromaSubsampling` | 実機は `420` / `422` / `444` の表記 |
+| 空の JSON body | body 不要の DescribeEndpoints / CancelJob は `Content-Type: application/json` かつ空 body を受理する。不正 JSON と prototype pollution は拒否する |
+
+### 6.4 実機と合わせていない点
+
 合わせていない違いは README の「Differences from AWS」にあります。サンプルが少なく断定できない点:
 
 - INPUT_INFORMATION の音声 `channels` は、モノラルの入力でも 2 だった。エミュレータは実際のチャンネル数を返す。

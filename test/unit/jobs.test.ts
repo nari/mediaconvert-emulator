@@ -70,6 +70,7 @@ describe('JobManager', () => {
     expect(a.status).toBe('SUBMITTED');
     expect(a).toMatchObject({ priority: 0, statusUpdateInterval: 'SECONDS_60', accelerationSettings: { mode: 'DISABLED' } });
     expect(jobs.create({ ...body(), priority: 5 }).priority).toBe(5);
+    expect(jobs.create({ ...body(), priority: null }).priority).toBe(0);
     expect(a.arn).toBe(`arn:aws:mediaconvert:us-east-1:000000000000:jobs/${a.id}`);
     expect(jobs.get(a.id).status).toBe('PROGRESSING');
     expect(jobs.get(b.id).status).toBe('SUBMITTED');
@@ -81,6 +82,19 @@ describe('JobManager', () => {
     const a = jobs.create(body('tok-1'));
     expect(jobs.create(body('tok-1')).id).toBe(a.id);
     expect(jobs.create(body('tok-2')).id).not.toBe(a.id);
+  });
+
+  it('待機中ジョブは priority の高い順、同値なら投入順に開始する', async () => {
+    const running = jobs.create(body());
+    const low = jobs.create({ ...body(), priority: -1 });
+    const high1 = jobs.create({ ...body(), priority: 10 });
+    const high2 = jobs.create({ ...body(), priority: 10 });
+    jobs.cancel(running.id);
+    await waitFor(() => jobs.get(high1.id).status === 'PROGRESSING');
+    expect(jobs.get(low.id).status).toBe('SUBMITTED');
+    expect(jobs.get(high2.id).status).toBe('SUBMITTED');
+    jobs.cancel(high1.id);
+    await waitFor(() => jobs.get(high2.id).status === 'PROGRESSING');
   });
 
   it('待機中・実行中のジョブをキャンセルでき、終了済みには何もしない', async () => {
