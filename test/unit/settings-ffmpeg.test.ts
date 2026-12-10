@@ -57,6 +57,7 @@ describe('validateCreateJob', () => {
       groupIndex: 0,
       outputIndex: 0,
       destination: { bucket: 'out-bucket', key: 'encoded/source_720p.mp4' },
+      faststart: true,
       video: { stretch: false, cbr: false, width: 1280, height: undefined, bitrate: undefined, maxBitrate: 5000000, bufSize: undefined, crf: 23, profile: undefined, level: undefined, bFrames: undefined, refs: undefined },
       audio: { selectorName: 'Audio Selector 1', selector: {}, bitrate: 96000, sampleRate: 48000, channels: 2 },
     }]);
@@ -112,6 +113,109 @@ describe('validateCreateJob', () => {
     expectBadRequest(job, 'width must be an even number', 'You set Rate control mode to CBR');
   });
 
+  it('既定値だけを no-op として受け付け、出力を変える値は拒否する', () => {
+    const ok = consoleJob() as Record<string, any>;
+    ok.settings.inputs[0].videoSelector = {
+      padVideo: 'DISABLED', colorSpace: 'FOLLOW', sampleRange: 'FOLLOW', alphaBehavior: 'DISCARD',
+      selectorType: 'AUTO', colorSpaceUsage: 'FALLBACK', embeddedTimecodeOverride: 'NONE',
+    };
+    Object.assign(ok.settings.outputGroups[0].outputs[0].videoDescription, { colorMetadata: 'INSERT', timecodeTrack: 'DISABLED' });
+    Object.assign(ok.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings, {
+      framerateConversionAlgorithm: 'FRAMEFORMER', writeMp4PackagingType: 'AVC1', endOfStreamMarkers: 'INCLUDE',
+    });
+    expect(validateCreateJob(ok).info).not.toHaveLength(0);
+
+    const bad = consoleJob() as Record<string, any>;
+    bad.settings.inputs[0].videoSelector = { padVideo: 'BLACK', pid: 1 };
+    Object.assign(bad.settings.outputGroups[0].outputs[0].videoDescription, { colorMetadata: 'IGNORE', timecodeTrack: 'ENABLED' });
+    Object.assign(bad.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings, {
+      framerateConversionAlgorithm: 'MAINTAIN_FRAME_COUNT', writeMp4PackagingType: 'AVC3', endOfStreamMarkers: 'SUPPRESS',
+    });
+    expectBadRequest(bad, 'padVideo="BLACK"', 'videoSelector.pid is not supported', 'colorMetadata="IGNORE"', 'MAINTAIN_FRAME_COUNT', 'AVC3', 'SUPPRESS');
+  });
+
+  it.each([
+    ['antiAlias', 'DISABLED'], ['antiAlias', 'ENABLED'], ['dropFrameTimecode', 'DISABLED'], ['dropFrameTimecode', 'ENABLED'],
+  ])('%s=%s は効果がないため受け付ける', (key, value) => {
+    const job = consoleJob() as Record<string, any>;
+    job.settings.outputGroups[0].outputs[0].videoDescription[key] = value;
+    expect(validateCreateJob(job).info).toContainEqual(expect.stringContaining(`${key}="${value}"`));
+  });
+
+  it('BASELINE profile では CABAC を拒否する', () => {
+    const job = consoleJob() as Record<string, any>;
+    Object.assign(job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings, {
+      codecProfile: 'BASELINE', entropyEncoding: 'CABAC',
+    });
+    expectBadRequest(job, 'entropyEncoding=CABAC requires codecProfile MAIN or HIGH');
+  });
+
+  it('MP4 設定は moovPlacement を実装し、既定値だけを no-op にする', () => {
+    const job = consoleJob() as Record<string, any>;
+    const mp4 = job.settings.outputGroups[0].outputs[0].containerSettings.mp4Settings;
+    Object.assign(mp4, { moovPlacement: 'NORMAL', cslgAtom: 'INCLUDE', cttsVersion: 0, freeSpaceBox: 'EXCLUDE', audioDuration: 'DEFAULT_CODEC_DURATION', c2paManifest: 'EXCLUDE' });
+    expect(validateCreateJob(job).outputs[0].faststart).toBe(false);
+    job.settings.outputGroups[0].outputs[0].containerSettings.mp4Settings = null;
+    expect(validateCreateJob(job).outputs[0].faststart).toBe(true);
+    job.settings.outputGroups[0].outputs[0].containerSettings.mp4Settings = { audioDuration: 'MATCH_VIDEO_DURATION', c2paManifest: 'INCLUDE', cttsVersion: 1, freeSpaceBox: 'INCLUDE' };
+    expectBadRequest(job, 'MATCH_VIDEO_DURATION', 'c2paManifest="INCLUDE"', 'cttsVersion=1', 'freeSpaceBox="INCLUDE"');
+  });
+
+  it('トップレベル値、文字列 map、ASCII token、nameModifier を仕様どおり検証する', () => {
+    const ok = consoleJob() as Record<string, any>;
+    Object.assign(ok, { priority: -50, statusUpdateInterval: 'SECONDS_10', billingTagsSource: 'QUEUE', simulateReservedQueue: 'ENABLED', tags: { a: 'b' }, clientRequestToken: 'ascii' });
+    expect(validateCreateJob(ok).info).toEqual(expect.arrayContaining([
+      expect.stringContaining('statusUpdateInterval'), expect.stringContaining('billingTagsSource'),
+      expect.stringContaining('simulateReservedQueue'), expect.stringContaining('tags'),
+    ]));
+    const bad = consoleJob() as Record<string, any>;
+    Object.assign(bad, { priority: 1.5, statusUpdateInterval: 'SECONDS_1', billingTagsSource: 'NOPE', simulateReservedQueue: 'NOPE', tags: { a: 1 }, clientRequestToken: '日本語' });
+    bad.settings.outputGroups[0].outputs[0].nameModifier = '';
+    expectBadRequest(bad, 'priority must be an integer', 'statusUpdateInterval="SECONDS_1"', 'billingTagsSource="NOPE"', 'simulateReservedQueue="NOPE"', 'tags must be a map', 'ASCII', 'nameModifier must not be empty');
+  });
+
+  it('H.264 と AAC の数値範囲・離散値・null 必須値を検証する', () => {
+    const ok = consoleJob() as Record<string, any>;
+    const h = ok.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings;
+    Object.assign(h, {
+      hrdBufferSize: 1152000000, slices: 32, softness: 128, minIInterval: 30, gopClosedCadence: 2147483647,
+      hrdBufferInitialFillPercentage: 100, hrdBufferFinalFillPercentage: 0, gopSize: Number.MAX_VALUE,
+      framerateControl: 'SPECIFIED', framerateNumerator: 1, framerateDenominator: 2147483647,
+    });
+    Object.assign(ok.settings.outputGroups[0].outputs[0].videoDescription, { sharpness: 100, fixedAfd: 15 });
+    expect(() => validateCreateJob(ok)).not.toThrow();
+    const bad = consoleJob() as Record<string, any>;
+    const bh = bad.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings;
+    Object.assign(bh, { rateControlMode: 'CBR', bitrate: null, hrdBufferSize: 1152000001, slices: 0, softness: 129 });
+    bad.settings.outputGroups[0].outputs[0].audioDescriptions[0].codecSettings.aacSettings.bitrate = 100000;
+    expectBadRequest(bad, 'compatible with CBR', '1152000000', 'slices', 'softness', '100000');
+  });
+
+  it('followSource は 1 だけを no-op として受け付ける', () => {
+    const job = consoleJob() as Record<string, any>;
+    job.settings.followSource = 2;
+    expectBadRequest(job, 'followSource=2');
+  });
+
+  it('QVBR fine tune は品質値の合計を 1/3 単位に丸める', () => {
+    const crf = (fine: number) => {
+      const job = consoleJob() as Record<string, any>;
+      job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings.qvbrSettings.qvbrQualityLevelFineTune = fine;
+      return validateCreateJob(job).outputs[0].video!.crf;
+    };
+    expect(crf(0.2)).toBe(22.3);
+    expect(crf(0.4)).toBe(22.3);
+  });
+
+  it('languageCode は仕様の enum だけを受け付け、customLanguageCode は拒否する', () => {
+    const ok = consoleJob() as Record<string, any>;
+    ok.settings.outputGroups[0].outputs[0].audioDescriptions[0].languageCode = 'JPN';
+    expect(validateCreateJob(ok).outputs[0].audio!.languageCode).toBe('jpn');
+    const bad = consoleJob() as Record<string, any>;
+    Object.assign(bad.settings.outputGroups[0].outputs[0].audioDescriptions[0], { languageCode: 'ZZZ', customLanguageCode: 'jpn' });
+    expectBadRequest(bad, 'languageCode="ZZZ" is not a valid LanguageCode', 'customLanguageCode is not supported');
+  });
+
   it('存在しない audioSourceName は拒否する', () => {
     const job = consoleJob() as Record<string, any>;
     job.settings.outputGroups[0].outputs[0].audioDescriptions[0].audioSourceName = 'Audio Selector 9';
@@ -147,6 +251,20 @@ describe('FFmpeg 引数の生成', () => {
     ]);
   });
 
+  it('entropyEncoding と moovPlacement を FFmpeg 引数に反映する', () => {
+    const args = (entropyEncoding: string, moovPlacement?: string) => {
+      const job = consoleJob() as Record<string, any>;
+      job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings.entropyEncoding = entropyEncoding;
+      job.settings.outputGroups[0].outputs[0].containerSettings.mp4Settings = { moovPlacement };
+      const out = validateCreateJob(job).outputs[0];
+      return buildArgs('/i', '/o', out, resolveStreams(ff, out), 0);
+    };
+    expect(args('CABAC')).toContain('cabac');
+    expect(args('CAVLC')).toContain('cavlc');
+    expect(args('CABAC', 'NORMAL')).not.toContain('-movflags');
+    expect(args('CABAC', 'PROGRESSIVE_DOWNLOAD')).toContain('+faststart');
+  });
+
   it('音声のない入力には無音トラックを付ける', () => {
     const out = validateCreateJob(consoleJob()).outputs[0];
     const streams = resolveStreams({ streams: [{ index: 0, codec_type: 'video' }], format: { duration: '2.0' } }, out);
@@ -154,16 +272,98 @@ describe('FFmpeg 引数の生成', () => {
     expect(buildArgs('/i', '/o', out, streams, 0).join(' ')).toContain('-f lavfi -t 2 -i anullsrc=r=48000:cl=stereo -map 0:0 -map 1:a');
   });
 
+  it('入力言語がない場合だけ languageCode を付け、無音にも付ける', () => {
+    const job = consoleJob() as Record<string, any>;
+    job.settings.outputGroups[0].outputs[0].audioDescriptions[0].languageCode = 'JPN';
+    const out = validateCreateJob(job).outputs[0];
+    const args = (language?: string) => {
+      const input = { streams: [ff.streams[0], { ...ff.streams[1], tags: language === undefined ? undefined : { language } }] };
+      const streams = resolveStreams(input, out);
+      return buildArgs('/i', '/o', out, streams, 0);
+    };
+    expect(args().join(' ')).toContain('-metadata:s:a:0 language=jpn');
+    expect(args('und').join(' ')).toContain('language=jpn');
+    expect(args('eng')).not.toContain('-metadata:s:a:0');
+    const silence = resolveStreams({ streams: [ff.streams[0]], format: { duration: '2' } }, out);
+    expect(buildArgs('/i', '/o', out, silence, 0).join(' ')).toContain('language=jpn');
+  });
+
+  it.each([[1, undefined], [2, undefined], [3, 2], [5, 2], [6, undefined], [8, 6]])(
+    'CODING_MODE_AUTO は入力 %i ch を %s ch にする',
+    (channels, expected) => {
+      const job = consoleJob() as Record<string, any>;
+      job.settings.outputGroups[0].outputs[0].audioDescriptions[0].codecSettings.aacSettings.codingMode = 'CODING_MODE_AUTO';
+      const out = validateCreateJob(job).outputs[0];
+      const input = { streams: [ff.streams[0], { ...ff.streams[1], channels }] };
+      const args = buildArgs('/i', '/o', out, resolveStreams(input, out), 0);
+      const index = args.indexOf('-ac');
+      expect(index < 0 ? undefined : Number(args[index + 1])).toBe(expected);
+    },
+  );
+
   it('映像のない入力で映像出力を求めるとエラー 1040', () => {
     const out = validateCreateJob(consoleJob()).outputs[0];
     expect(() => resolveStreams({ streams: [{ index: 0, codec_type: 'audio' }] }, out)).toThrow(expect.objectContaining({ code: 1040 }));
   });
 
-  it('音声トラック指定が音声でなければエラー 1040', () => {
+  it('tracks は音声トラックだけを数え、なければエラー 1040', () => {
+    const two = { streams: [...ff.streams, { index: 2, codec_type: 'audio' }] };
+    const select = (track: number) => {
+      const job = consoleJob() as Record<string, any>;
+      job.settings.inputs[0].audioSelectors['Audio Selector 1'] = { selectorType: 'TRACK', tracks: [track] };
+      return resolveStreams(two, validateCreateJob(job).outputs[0]).audio;
+    };
+    expect(select(1)).toBe(1);
+    expect(select(2)).toBe(2);
+    expect(() => select(3)).toThrow(expect.objectContaining({ code: 1040 }));
+  });
+
+  it.each([
+    [undefined, -90, undefined],
+    ['DEGREE_0', -90, undefined],
+    ['DEGREES_90', undefined, 'transpose=clock'],
+    ['DEGREES_180', undefined, 'hflip,vflip'],
+    ['DEGREES_270', undefined, 'transpose=cclock'],
+    ['AUTO', undefined, undefined],
+    ['AUTO', -90, 'transpose=clock'],
+    ['AUTO', 90, 'transpose=cclock'],
+    ['AUTO', -45, undefined],
+  ])('rotate: %s、入力の回転メタデータ %s → %s', (rotate, rotation, filter) => {
     const job = consoleJob() as Record<string, any>;
-    job.settings.inputs[0].audioSelectors['Audio Selector 1'] = { selectorType: 'TRACK', tracks: [1] };
+    job.settings.inputs[0].videoSelector = { rotate };
     const out = validateCreateJob(job).outputs[0];
-    expect(() => resolveStreams(ff, out)).toThrow(expect.objectContaining({ code: 1040 }));
+    const input = { streams: [{ index: 0, codec_type: 'video', side_data_list: rotation === undefined ? [] : [{ rotation }] }, ff.streams[1]] };
+    const args = buildArgs('/i', '/o', out, resolveStreams(input, out), 0);
+    expect(args[args.indexOf('-vf') + 1]).toBe([filter, 'scale=1280:-2'].filter(Boolean).join(','));
+    expect(args.includes('-display_rotation')).toBe(rotation !== undefined);
+  });
+
+  it('インターレース入力はデインターレースする', () => {
+    const out = validateCreateJob(consoleJob()).outputs[0];
+    const input = { streams: [{ index: 0, codec_type: 'video', field_order: 'tt' }, ff.streams[1]] };
+    expect(buildArgs('/i', '/o', out, resolveStreams(input, out), 0)).toContain('bwdif=mode=send_frame,scale=1280:-2');
+  });
+
+  it('gopSizeUnits は省略時 AUTO、SECONDS は GOP の上限も合わせる', () => {
+    const args = (h264: object) => {
+      const job = consoleJob() as Record<string, any>;
+      Object.assign(job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings, h264);
+      const plan = validateCreateJob(job);
+      const input = { streams: [{ index: 0, codec_type: 'video', r_frame_rate: '30000/1001' }, ff.streams[1]] };
+      return { plan, args: buildArgs('/i', '/o', plan.outputs[0], resolveStreams(input, plan.outputs[0]), 0) };
+    };
+    const auto = args({ gopSize: 2 });
+    expect(auto.args).not.toContain('-g');
+    expect(auto.plan.info).toContainEqual(expect.stringContaining('gopSize has no effect'));
+    expect(args({ gopSize: 0, gopSizeUnits: 'FRAMES' }).plan.info).toContainEqual(expect.stringContaining('gopSize=0 is accepted'));
+    const seconds = args({ gopSize: 10, gopSizeUnits: 'SECONDS' }).plan.outputs[0];
+    expect(buildArgs('/i', '/o', seconds, resolveStreams(ff, seconds), 0).join(' ')).toContain('-g 2147483647');
+    expect(args({ gopSize: 20, gopSizeUnits: 'SECONDS' }).args.join(' ')).toContain('-force_key_frames expr:gte(t,n_forced*20) -g 600');
+    expect(args({ gopSize: 2, gopSizeUnits: 'SECONDS', framerateControl: 'SPECIFIED', framerateNumerator: 60, framerateDenominator: 1 }).args.join(' ')).toContain('-g 120');
+    expect(args({ gopSize: 0.1, gopSizeUnits: 'FRAMES' }).args.join(' ')).toContain('-g 1');
+    expect(args({ gopSize: Number.MAX_VALUE, gopSizeUnits: 'FRAMES' }).args.join(' ')).toContain('-g 2147483647');
+    expect(args({ gopSize: 0.001, gopSizeUnits: 'SECONDS' }).args.join(' ')).toContain('-g 1');
+    expect(args({ gopSize: Number.MAX_VALUE, gopSizeUnits: 'SECONDS' }).args.join(' ')).toContain('-g 2147483647');
   });
 
   it('scalingBehavior: DEFAULT はレターボックス、STRETCH は引き伸ばし', () => {

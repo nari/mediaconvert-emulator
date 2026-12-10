@@ -414,6 +414,26 @@ SDK は未知のキーを無視し、欠けたキーも `undefined` として通
 | 入力ファイルなし | `1404`。ロールに `s3:ListBucket` がないと S3 が 403 を返すので `1401` |
 | イベント | `PROGRESSING` → `INPUT_INFORMATION` → `NEW_WARNING`（警告ごと） → `COMPLETE`。`CANCELED` は変換中のキャンセルでだけ届いた（SUBMITTED 中の取り消しでは届かなかった） |
 
+### 6.3 API リファレンスとの照合（2026-12-10 実施）
+
+[API リファレンス](https://docs.aws.amazon.com/pdfs/mediaconvert/latest/apireference/mediaconvert-api.pdf)と照合し、次を合わせました。実機では未確認です。
+
+| 項目 | 仕様 |
+|---|---|
+| `AudioSelector.tracks` | 音声トラックだけを数える。全トラックを数えるのは `selectorType: STREAM` |
+| `VideoSelector.rotate` | 既定では、回転メタデータがあっても回転せず、メタデータも引き継がない。`AUTO` は 90 度単位から 1 度以内のときだけ従う |
+| `H264Settings.interlaceMode` | `PROGRESSIVE` は入力の走査方式に関わらずプログレッシブで出力する |
+| `H264Settings.gopSizeUnits` | 省略時は自動。`gopSize` は `FRAMES` / `SECONDS` のときだけ使う |
+| `CreateJobRequest.priority` | 整数 `-50..50`。待機中は値が高い順、同値なら投入順に開始する |
+| `H264Settings.entropyEncoding` | `CABAC` / `CAVLC` を libx264 の `-coder` に変換する |
+| `Mp4Settings.moovPlacement` | 省略時と `PROGRESSIVE_DOWNLOAD` は MOOV を先頭にし、`NORMAL` は末尾にする |
+| `AudioDescription.languageCode` | `FOLLOW_INPUT` では入力の言語がないか `und` の場合だけ、指定した ISO 639-2 コードを出力に設定する |
+| `AacSettings.codingMode: CODING_MODE_AUTO` | 入力が 3〜5 ch なら 2.0、7 ch 以上なら 5.1 にし、1 / 2 / 6 ch は維持する |
+| Probe の `codecMetadata.fieldOrder` | FFmpeg の表示順に従い `tt` / `bt` は `TopFieldFirst`、`bb` / `tb` は `BottomFieldFirst` |
+| 空の JSON body | body 不要の DescribeEndpoints / CancelJob は `Content-Type: application/json` かつ空 body を受理する。不正 JSON と prototype pollution は拒否する |
+
+### 6.4 実機と合わせていない点
+
 合わせていない違いは README の「Differences from AWS」にあります。サンプルが少なく断定できない点:
 
 - INPUT_INFORMATION の音声 `channels` は、モノラルの入力でも 2 だった。エミュレータは実際のチャンネル数を返す。

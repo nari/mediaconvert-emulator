@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process';
 import { ErrorCode, JobError } from './errors.ts';
-import type { Ffprobe } from './probe.ts';
-import type { OutputPlan } from './settings.ts';
+import { interlaced, ratio, type Ffprobe } from './probe.ts';
+import type { OutputPlan, Rotate } from './settings.ts';
 
-// silence: 入力に音声がないときに作る無音トラックの長さ（秒）
-export type Streams = { video?: number; audio?: number; silence?: number };
+// silence: 入力に音声がないときに作る無音トラックの長さ（秒）。rotate: 時計回りの角度。displayMatrix: 入力に回転メタデータがある
+export type Streams = {
+  video?: number; audio?: number; silence?: number;
+  fps?: number; deinterlace?: boolean; rotate?: 90 | 180 | 270; displayMatrix?: boolean;
+  audioChannels?: number; setAudioLanguage?: boolean;
+};
 
 // 出力計画が使う入力ストリーム（ffprobe の絶対 index）を決める
 export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
@@ -17,32 +21,54 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
     }
     if (!v) throw new JobError(ErrorCode.MISSING_VIDEO, 'Your input file doesn\'t have video that the transcoder can consume.');
     result.video = v.index;
+    const fps = ratio(v.r_frame_rate, '/');
+    if (fps) result.fps = fps.numerator / fps.denominator;
+    if (interlaced(v)) result.deinterlace = true;
+    const rotation = v.side_data_list?.find((d) => d.rotation !== undefined)?.rotation;
+    if (rotation !== undefined) result.displayMatrix = true;
+    result.rotate = rotationOf(out.video.rotate, rotation);
   }
   if (out.audio) {
     const track = out.audio.selector.track;
-    if (track !== undefined) {
-      // tracks は Probe の index と同じ 1 始まりのトラック番号
-      const a = streams.find((s) => s.index === track - 1);
-      if (a?.codec_type !== 'audio') {
-        throw new JobError(ErrorCode.INVALID_SETTINGS, `Invalid audio track specified for audio_selector [${out.audio.selector.position}]. Audio track [${track}] not found in input container.`);
-      }
+    // tracks は音声トラックだけを数えた 1 始まりの番号（AudioSelector.Tracks の仕様）
+    const a = track === undefined ? streams.find((s) => s.codec_type === 'audio') : streams.filter((s) => s.codec_type === 'audio')[track - 1];
+    if (track !== undefined && !a) {
+      throw new JobError(ErrorCode.INVALID_SETTINGS, `Invalid audio track specified for audio_selector [${out.audio.selector.position}]. Audio track [${track}] not found in input container.`);
+    }
+    if (a) {
       result.audio = a.index;
+      result.audioChannels = a.channels;
+      result.setAudioLanguage = !!out.audio.languageCode && (!a.tags?.language || a.tags.language.toLowerCase() === 'und');
     } else {
-      const a = streams.find((s) => s.codec_type === 'audio');
       const duration = Number(ff.format?.duration);
       // 実機と同じく、音声のない入力には無音トラックを付ける
-      if (a) result.audio = a.index;
-      else if (duration > 0) result.silence = duration;
-      else throw new JobError(ErrorCode.MISSING_AUDIO, 'The input has no audio and its duration is unknown.');
+      if (duration > 0) {
+        result.silence = duration;
+        result.setAudioLanguage = !!out.audio.languageCode;
+      } else throw new JobError(ErrorCode.MISSING_AUDIO, 'The input has no audio and its duration is unknown.');
     }
   }
   return result;
 }
 
+// 既定は回転なし。AUTO は入力の回転メタデータ（ffprobe は反時計回り）が 90 度単位から 1 度以内のときだけ従う（InputRotate の仕様）
+function rotationOf(rotate: Rotate | undefined, metadata = 0): Streams['rotate'] {
+  const clockwise = rotate === 'AUTO' ? -metadata : Number(rotate?.split('_')[1] ?? 0);
+  const right = Math.round(clockwise / 90) * 90;
+  if (Math.abs(clockwise - right) > 1) return undefined;
+  const deg = ((right % 360) + 360) % 360;
+  return deg === 90 || deg === 180 || deg === 270 ? deg : undefined;
+}
+
+const ROTATE_FILTER = { 90: 'transpose=clock', 180: 'hflip,vflip', 270: 'transpose=cclock' } as const;
+
 // FFmpeg の引数配列を組み立てる。シェルは使わず、ユーザー由来の値は検証済みの数値と enum のみ
 // -protocol_whitelist file: 入力に仕込まれたプレイリスト等から外部 URL を読ませない（SSRF 対策）
 export function buildArgs(input: string, output: string, out: OutputPlan, streams: Streams, threads: number): string[] {
-  const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-protocol_whitelist', 'file', '-i', input];
+  const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-protocol_whitelist', 'file'];
+  // 入力の回転メタデータを打ち消す（FFmpeg の自動回転も出力への引き継ぎも止める）
+  if (streams.displayMatrix) args.push('-display_rotation', '0');
+  args.push('-i', input);
   const silence = out.audio && streams.silence;
   if (silence) args.push('-f', 'lavfi', '-t', String(silence), '-i', `anullsrc=r=${out.audio!.sampleRate ?? 48000}:cl=stereo`);
   if (streams.video !== undefined) args.push('-map', `0:${streams.video}`);
@@ -62,13 +88,23 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
       args.push('-b:v', String(v.bitrate), '-maxrate', String(max), '-bufsize', String(v.bufSize ?? max * 2));
       if (v.cbr) args.push('-minrate', String(v.bitrate));
     }
-    const filter = scaleFilter(v.width, v.height, v.stretch);
-    if (filter) args.push('-vf', filter);
+    const filters = [
+      streams.deinterlace && 'bwdif=mode=send_frame', // 出力は常に PROGRESSIVE
+      streams.rotate && ROTATE_FILTER[streams.rotate],
+      scaleFilter(v.width, v.height, v.stretch),
+    ].filter(Boolean);
+    if (filters.length) args.push('-vf', filters.join(','));
     if (v.framerate) args.push('-r', `${v.framerate[0]}/${v.framerate[1]}`);
-    if (v.gop?.units === 'FRAMES') args.push('-g', String(Math.max(1, Math.round(v.gop.size))));
-    if (v.gop?.units === 'SECONDS') args.push('-force_key_frames', `expr:gte(t,n_forced*${v.gop.size})`);
+    if (v.gop?.units === 'FRAMES') args.push('-g', String(clampGop(Math.round(v.gop.size))));
+    if (v.gop?.units === 'SECONDS') {
+      args.push('-force_key_frames', `expr:gte(t,n_forced*${v.gop.size})`);
+      // x264 の既定（250 フレーム）で途中にキーフレームが入らないよう、GOP の上限も合わせる
+      const fps = v.framerate ? v.framerate[0] / v.framerate[1] : streams.fps;
+      args.push('-g', String(clampGop(fps ? Math.ceil(v.gop.size * fps) : Infinity)));
+    }
     if (v.bFrames !== undefined) args.push('-bf', String(v.bFrames));
     if (v.refs !== undefined) args.push('-refs', String(v.refs));
+    if (v.coder) args.push('-coder', v.coder);
   } else {
     args.push('-vn');
   }
@@ -78,15 +114,22 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
     args.push('-c:a', 'aac');
     if (a.bitrate) args.push('-b:a', String(a.bitrate));
     if (a.sampleRate) args.push('-ar', String(a.sampleRate));
-    if (a.channels) args.push('-ac', String(a.channels));
+    const autoChannels = a.autoChannels && streams.audioChannels !== undefined
+      ? streams.audioChannels > 6 ? 6 : streams.audioChannels >= 3 && streams.audioChannels <= 5 ? 2 : undefined
+      : undefined;
+    if (a.channels || autoChannels) args.push('-ac', String(a.channels ?? autoChannels));
+    if (streams.setAudioLanguage && a.languageCode) args.push('-metadata:s:a:0', `language=${a.languageCode}`);
   } else {
     args.push('-an');
   }
 
   if (threads > 0) args.push('-threads', String(threads));
-  args.push('-movflags', '+faststart', '-f', 'mp4', '-progress', 'pipe:1', '-nostats', output);
+  if (out.faststart) args.push('-movflags', '+faststart');
+  args.push('-f', 'mp4', '-progress', 'pipe:1', '-nostats', output);
   return args;
 }
+
+const clampGop = (frames: number) => Math.min(2147483647, Math.max(1, frames));
 
 // MediaConvert の scalingBehavior: DEFAULT はレターボックス（Fit with padding）、片側指定は比率維持
 export function scaleFilter(width?: number, height?: number, stretch = false): string | undefined {

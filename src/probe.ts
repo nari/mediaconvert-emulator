@@ -30,6 +30,7 @@ export type FfprobeStream = {
   bit_rate?: string;
   duration?: string;
   tags?: Record<string, string>;
+  side_data_list?: { rotation?: number }[];
 };
 export type Ffprobe = {
   streams?: FfprobeStream[];
@@ -61,15 +62,18 @@ const codecOf = (name = '') => CODECS[name] ?? (name.startsWith('pcm_') ? 'PCM' 
 const COLOR_PRIMARIES: Record<string, string> = {
   bt709: 'ITU_709', bt470m: 'ITU_470M', bt470bg: 'ITU_470BG', smpte170m: 'SMPTE_170M', smpte240m: 'SMPTE_240M',
   film: 'GENERIC_FILM', bt2020: 'ITU_2020', smpte428: 'SMPTE_428_1', smpte431: 'SMPTE_431_2', smpte432: 'SMPTE_EG_432_1',
+  ebu3213: 'EBU_3213_E',
 };
 const TRANSFER: Record<string, string> = {
-  bt709: 'ITU_709', gamma22: 'ITU_470M', gamma28: 'ITU_470BG', smpte170m: 'SMPTE_170M', smpte240m: 'SMPTE_240M',
+  bt709: 'ITU_709', bt470m: 'ITU_470M', gamma22: 'ITU_470M', bt470bg: 'ITU_470BG', gamma28: 'ITU_470BG', smpte170m: 'SMPTE_170M', smpte240m: 'SMPTE_240M',
+  log100: 'LOG10_2', log316: 'LOC10_2_5', bt1361e: 'ITU_1361',
   linear: 'LINEAR', 'iec61966-2-4': 'IEC_61966_2_4', 'iec61966-2-1': 'IEC_61966_2_1', 'bt2020-10': 'ITU_2020_10bit',
   'bt2020-12': 'ITU_2020_12bit', smpte2084: 'SMPTE_2084', smpte428: 'SMPTE_428_1', 'arib-std-b67': 'ARIB_B67',
 };
 const MATRIX: Record<string, string> = {
   gbr: 'RGB', bt709: 'ITU_709', fcc: 'FCC', bt470bg: 'ITU_470BG', smpte170m: 'SMPTE_170M', smpte240m: 'SMPTE_240M',
   ycgco: 'YCgCo', bt2020nc: 'ITU_2020_NCL', bt2020c: 'ITU_2020_CL', smpte2085: 'SMPTE_2085',
+  'chroma-derived-nc': 'CD_NCL', 'chroma-derived-c': 'CD_CL', ictcp: 'ITU_2100ICtCp',
 };
 
 const WEBM_CODECS = new Set(['vp8', 'vp9', 'av1', 'opus', 'vorbis', 'webvtt']);
@@ -104,7 +108,7 @@ const posInt = (v: unknown) => {
   const n = num(v);
   return n !== undefined && n > 0 ? Math.round(n) : undefined;
 };
-const ratio = (v: string | undefined, sep: string) => {
+export const ratio = (v: string | undefined, sep: string) => {
   const [a, b] = (v ?? '').split(sep).map(Number);
   return a > 0 && b > 0 ? { numerator: a, denominator: b } : undefined;
 };
@@ -127,7 +131,7 @@ function colorsOf(s: FfprobeStream) {
 }
 
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
-const interlaced = (s: FfprobeStream) => ['tt', 'bb', 'tb', 'bt'].includes(s.field_order ?? '');
+export const interlaced = (s: FfprobeStream) => ['tt', 'bb', 'tb', 'bt'].includes(s.field_order ?? '');
 const chromaOf = (s: FfprobeStream) => /^yuvj?(4\d\d)p/.exec(s.pix_fmt ?? '')?.[1];
 
 // videoProperties.codecMetadata。実機で確かめた H.264 と HEVC だけ返す（docs/design.md 6.2）
@@ -141,6 +145,9 @@ function codecMetadataOf(s: FfprobeStream) {
     level: s.level && s.level > 0 ? (s.level / (h264 ? 10 : 30)).toFixed(1) : undefined,
     chromaSubsampling: chromaOf(s),
     scanType: interlaced(s) ? 'Interlaced' : 'Progressive',
+    // FFmpeg の 2 文字目は表示順を表す
+    fieldOrder: ['tt', 'bt'].includes(s.field_order ?? '') ? 'TopFieldFirst'
+      : ['bb', 'tb'].includes(s.field_order ?? '') ? 'BottomFieldFirst' : undefined,
     width: posInt(s.width),
     height: posInt(s.height),
     bitDepth: bitDepthOf(s),
@@ -257,7 +264,8 @@ export function toProbeResult(ff: Ffprobe, meta: S3ObjectMeta) {
       }));
     } else if (s.codec_type === 'subtitle' || s.codec_type === 'data') {
       mapping.dataTrackIndexes.push(index);
-      tracks.push(compact({ ...base, trackType: 'data' }));
+      const lang = s.tags?.language;
+      tracks.push(compact({ ...base, trackType: 'data', dataProperties: lang && /^[a-z]{3}$/.test(lang) ? { languageCode: lang } : undefined }));
     }
   }
 

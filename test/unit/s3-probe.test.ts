@@ -117,6 +117,43 @@ describe('toProbeResult', () => {
     const r = toProbeResult({ ...mp4, streams: [mp4.streams![0]] }, {});
     expect(r.trackMappings).toEqual([{ videoTrackIndexes: [1] }]);
   });
+
+  it('追加の色 enum、表示順の fieldOrder、data track の言語を返す', () => {
+    const video = mp4.streams![0];
+    const result = toProbeResult({ streams: [
+      { ...video, field_order: 'bt', color_primaries: 'ebu3213', color_transfer: 'log316', color_space: 'ictcp' },
+      { index: 1, codec_type: 'data', codec_name: 'bin_data', tags: { language: 'jpn' } },
+    ] }, {});
+    const v = result.container.tracks[0] as Record<string, any>;
+    expect(v.videoProperties).toMatchObject({
+      colorPrimaries: 'EBU_3213_E', transferCharacteristics: 'LOC10_2_5', matrixCoefficients: 'ITU_2100ICtCp',
+      codecMetadata: { fieldOrder: 'TopFieldFirst' },
+    });
+    expect(result.container.tracks[1]).toMatchObject({ dataProperties: { languageCode: 'jpn' } });
+
+    const fieldOrder = (order: string) => (toProbeResult({ streams: [{ ...video, field_order: order }] }, {}).container.tracks[0] as Record<string, any>).videoProperties.codecMetadata.fieldOrder;
+    expect(fieldOrder('tt')).toBe('TopFieldFirst');
+    expect(fieldOrder('tb')).toBe('BottomFieldFirst');
+    expect(fieldOrder('bb')).toBe('BottomFieldFirst');
+    expect(fieldOrder('unknown')).toBeUndefined();
+  });
+
+  it.each([
+    ['bt470m', 'ITU_470M'], ['gamma22', 'ITU_470M'], ['bt470bg', 'ITU_470BG'], ['gamma28', 'ITU_470BG'],
+    ['log100', 'LOG10_2'], ['bt1361e', 'ITU_1361'],
+  ])('FFmpeg transfer %s を Probe enum %s に変換する', (color_transfer, expected) => {
+    const video = { ...mp4.streams![0], color_transfer };
+    const track = toProbeResult({ streams: [video] }, {}).container.tracks[0] as Record<string, any>;
+    expect(track.videoProperties.transferCharacteristics).toBe(expected);
+  });
+
+  it.each([
+    ['chroma-derived-nc', 'CD_NCL'], ['chroma-derived-c', 'CD_CL'],
+  ])('FFmpeg matrix %s を Probe enum %s に変換する', (color_space, expected) => {
+    const video = { ...mp4.streams![0], color_space };
+    const track = toProbeResult({ streams: [video] }, {}).container.tracks[0] as Record<string, any>;
+    expect(track.videoProperties.matrixCoefficients).toBe(expected);
+  });
 });
 
 describe('入力の情報と警告', () => {

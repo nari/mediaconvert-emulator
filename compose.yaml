@@ -2,7 +2,7 @@
 #   docker compose up -d
 # 他のプロジェクトからは compose.yaml に次を書くだけで取り込める（タグ部分で版を固定する）:
 #   include:
-#     - https://github.com/nari/mediaconvert-emulator.git#v0.2.0:compose.yaml
+#     - https://github.com/nari/mediaconvert-emulator.git#v0.3.0:compose.yaml
 # アプリ側は MediaConvert だけをエミュレータへ、それ以外を Floci へ向ける:
 #   AWS_ENDPOINT_URL=http://localhost:4566
 #   AWS_ENDPOINT_URL_MEDIACONVERT=http://localhost:8080

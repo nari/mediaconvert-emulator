@@ -12,6 +12,10 @@ describe('checkResponse', () => {
     expect(checkResponse('GetJob', 200, undefined, JSON.stringify({ job }))).toEqual([]);
     expect(checkResponse('CancelJob', 202, undefined, '{}')).toEqual([]);
     expect(checkResponse('CancelJob', 202, undefined, '')).toEqual([]);
+    expect(checkResponse('Probe', 200, undefined, JSON.stringify({ probeResults: [{ container: { tracks: [
+      { index: 1, codec: 'AVC', trackType: 'video', videoProperties: { colorPrimaries: 'EBU_3213_E', transferCharacteristics: 'LOC10_2_5', matrixCoefficients: 'ITU_2100ICtCp', codecMetadata: { fieldOrder: 'TopFieldFirst' } } },
+      { index: 2, codec: 'WEBVTT', trackType: 'data', dataProperties: { languageCode: 'jpn' } },
+    ] } }] }))).toEqual([]);
   });
 
   it('キー名・型・enum・必須項目の食い違いを JSON パス付きで返す', () => {
