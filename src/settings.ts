@@ -215,7 +215,8 @@ function validateInput(input: unknown, ctx: Ctx, plan: Plan): Map<string, AudioS
       const sat = `${at}.audioSelectors["${name}"]`;
       if (!ctx.keys(sel, sat, ['selectorType', 'tracks'], { defaultSelection: ANY, offset: [0], programSelection: ANY })) continue;
       const type = ctx.oneOf(sel.selectorType, `${sat}.selectorType`, ['TRACK'] as const);
-      if (type === 'TRACK' || sel.tracks !== undefined) {
+      if (sel.tracks !== undefined && sel.tracks !== null) {
+        if (!type) ctx.errors.push(`/inputs/0/audioSelectors/${name}: selectorType is a required property`);
         const tracks = sel.tracks;
         if (!Array.isArray(tracks) || tracks.length !== 1 || !Number.isInteger(tracks[0]) || (tracks[0] as number) < 1) {
           ctx.errors.push(`${sat}.tracks must contain exactly one track number >= 1 in the emulator`);
@@ -377,7 +378,9 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
   }
 
   const profile = ctx.oneOf(h.codecProfile, `${hat}.codecProfile`, ['BASELINE', 'MAIN', 'HIGH'] as const);
-  if (profile === 'BASELINE' && entropy === 'CABAC') ctx.errors.push(`${hat}.entropyEncoding=CABAC requires codecProfile MAIN or HIGH`);
+  if (profile === 'BASELINE' && (entropy !== 'CAVLC' || h.numberBFramesBetweenReferenceFrames == null)) {
+    ctx.errors.push(`${hat}.codecProfile=BASELINE requires entropyEncoding=CAVLC and numberBFramesBetweenReferenceFrames`);
+  }
   plan.profile = profile?.toLowerCase();
   const level = ctx.oneOf(h.codecLevel, `${hat}.codecLevel`, LEVELS);
   plan.level = level && level !== 'AUTO' ? level.slice(6).replace('_', '.') : undefined;
@@ -391,10 +394,11 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
   }
 
   const gopSize = ctx.num(h.gopSize, `${hat}.gopSize`, 0, Infinity);
-  const units = ctx.oneOf(h.gopSizeUnits, `${hat}.gopSizeUnits`, ['FRAMES', 'SECONDS', 'AUTO'] as const) ?? 'AUTO';
-  if (gopSize && units !== 'AUTO') plan.gop = { size: gopSize, units };
-  else if (gopSize) ctx.info.push(`${hat}.gopSize has no effect because gopSizeUnits is AUTO (the default)`);
-  else if (gopSize === 0) ctx.info.push(`${hat}.gopSize=0 is accepted but has no effect in the emulator`);
+  const units = ctx.oneOf(h.gopSizeUnits, `${hat}.gopSizeUnits`, ['FRAMES', 'SECONDS', 'AUTO'] as const);
+  // 実機: gopSize だけなら FRAMES、AUTO との併用と 0 は 400（docs/design.md 6.3）
+  if (gopSize === 0) ctx.errors.push(`${hat}.gopSize: Should be greater than 0`);
+  else if (gopSize && units === 'AUTO') ctx.errors.push(`${hat}: In this output, you specified a value for GopSize and you set GopSizeUnits to AUTO. But these settings aren't compatible. Either remove GopSize from your job settings or set GopSizeUnits to FRAMES or SECONDS.`);
+  else if (gopSize) plan.gop = { size: gopSize, units: units === 'SECONDS' ? units : 'FRAMES' };
   plan.bFrames = ctx.int(h.numberBFramesBetweenReferenceFrames, `${hat}.numberBFramesBetweenReferenceFrames`, 0, 7);
   plan.refs = ctx.int(h.numberReferenceFrames, `${hat}.numberReferenceFrames`, 1, 6);
   return plan;

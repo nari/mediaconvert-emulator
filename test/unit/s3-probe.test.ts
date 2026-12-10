@@ -118,24 +118,19 @@ describe('toProbeResult', () => {
     expect(r.trackMappings).toEqual([{ videoTrackIndexes: [1] }]);
   });
 
-  it('追加の色 enum、表示順の fieldOrder、data track の言語を返す', () => {
+  it('追加の色 enum、時計回りの rotation、data track の言語を返す', () => {
     const video = mp4.streams![0];
     const result = toProbeResult({ streams: [
-      { ...video, field_order: 'bt', color_primaries: 'ebu3213', color_transfer: 'log316', color_space: 'ictcp' },
+      { ...video, field_order: 'bt', side_data_list: [{ rotation: 90 }], color_primaries: 'ebu3213', color_transfer: 'log316', color_space: 'ictcp' },
       { index: 1, codec_type: 'data', codec_name: 'bin_data', tags: { language: 'jpn' } },
     ] }, {});
     const v = result.container.tracks[0] as Record<string, any>;
     expect(v.videoProperties).toMatchObject({
       colorPrimaries: 'EBU_3213_E', transferCharacteristics: 'LOC10_2_5', matrixCoefficients: 'ITU_2100ICtCp',
-      codecMetadata: { fieldOrder: 'TopFieldFirst' },
+      rotation: 270, codecMetadata: { scanType: 'Interlaced' },
     });
+    expect(v.videoProperties.codecMetadata).not.toHaveProperty('fieldOrder');
     expect(result.container.tracks[1]).toMatchObject({ dataProperties: { languageCode: 'jpn' } });
-
-    const fieldOrder = (order: string) => (toProbeResult({ streams: [{ ...video, field_order: order }] }, {}).container.tracks[0] as Record<string, any>).videoProperties.codecMetadata.fieldOrder;
-    expect(fieldOrder('tt')).toBe('TopFieldFirst');
-    expect(fieldOrder('tb')).toBe('BottomFieldFirst');
-    expect(fieldOrder('bb')).toBe('BottomFieldFirst');
-    expect(fieldOrder('unknown')).toBeUndefined();
   });
 
   it.each([

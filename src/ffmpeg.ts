@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { ErrorCode, JobError } from './errors.ts';
-import { interlaced, ratio, type Ffprobe } from './probe.ts';
+import { ratio, type Ffprobe } from './probe.ts';
 import type { OutputPlan, Rotate } from './settings.ts';
 
-// silence: 入力に音声がないときに作る無音トラックの長さ（秒）。rotate: 時計回りの角度。displayMatrix: 入力に回転メタデータがある
+// silence: 入力に音声がないときに作る無音トラックの長さ（秒）。sar: 入力の画素比。rotate: 時計回りの角度。displayMatrix: 入力に回転メタデータがある
 export type Streams = {
   video?: number; audio?: number; silence?: number;
-  fps?: number; deinterlace?: boolean; rotate?: 90 | 180 | 270; displayMatrix?: boolean;
+  fps?: number; sar?: string; rotate?: 90 | 180 | 270; displayMatrix?: boolean;
   audioChannels?: number; setAudioLanguage?: boolean;
 };
 
@@ -23,10 +23,13 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
     result.video = v.index;
     const fps = ratio(v.r_frame_rate, '/');
     if (fps) result.fps = fps.numerator / fps.denominator;
-    if (interlaced(v)) result.deinterlace = true;
     const rotation = v.side_data_list?.find((d) => d.rotation !== undefined)?.rotation;
     if (rotation !== undefined) result.displayMatrix = true;
     result.rotate = rotationOf(out.video.rotate, rotation);
+    // 実機は縮尺を変えても入力の画素比を引き継ぐ（90 度回すと逆数になる）
+    const sar = ratio(v.sample_aspect_ratio, ':');
+    const quarter = result.rotate === 90 || result.rotate === 270;
+    if (sar) result.sar = quarter ? `${sar.denominator}/${sar.numerator}` : `${sar.numerator}/${sar.denominator}`;
   }
   if (out.audio) {
     const track = out.audio.selector.track;
@@ -36,9 +39,12 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
       throw new JobError(ErrorCode.INVALID_SETTINGS, `Invalid audio track specified for audio_selector [${out.audio.selector.position}]. Audio track [${track}] not found in input container.`);
     }
     if (a) {
+      if (out.audio.autoChannels && a.channels && ![1, 2, 6].includes(a.channels)) {
+        throw new JobError(ErrorCode.INVALID_SETTINGS, `AAC audio encoder only supports 1, 2, or 6 channel outputs, but we found [${a.channels}] channels in your input. Adjust the number of channels in this audioDescription, or apply remix settings to your audio source, and resubmit your job.`);
+      }
       result.audio = a.index;
       result.audioChannels = a.channels;
-      result.setAudioLanguage = !!out.audio.languageCode && (!a.tags?.language || a.tags.language.toLowerCase() === 'und');
+      result.setAudioLanguage = !!out.audio.languageCode && !a.tags?.language;
     } else {
       const duration = Number(ff.format?.duration);
       // 実機と同じく、音声のない入力には無音トラックを付ける
@@ -89,9 +95,8 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
       if (v.cbr) args.push('-minrate', String(v.bitrate));
     }
     const filters = [
-      streams.deinterlace && 'bwdif=mode=send_frame', // 出力は常に PROGRESSIVE
       streams.rotate && ROTATE_FILTER[streams.rotate],
-      scaleFilter(v.width, v.height, v.stretch),
+      scaleFilter(v.width, v.height, v.stretch, streams.sar),
     ].filter(Boolean);
     if (filters.length) args.push('-vf', filters.join(','));
     if (v.framerate) args.push('-r', `${v.framerate[0]}/${v.framerate[1]}`);
@@ -114,9 +119,8 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
     args.push('-c:a', 'aac');
     if (a.bitrate) args.push('-b:a', String(a.bitrate));
     if (a.sampleRate) args.push('-ar', String(a.sampleRate));
-    const autoChannels = a.autoChannels && streams.audioChannels !== undefined
-      ? streams.audioChannels > 6 ? 6 : streams.audioChannels >= 3 && streams.audioChannels <= 5 ? 2 : undefined
-      : undefined;
+    // 実機はモノラルの入力もステレオとして扱う
+    const autoChannels = a.autoChannels && streams.audioChannels === 1 ? 2 : undefined;
     if (a.channels || autoChannels) args.push('-ac', String(a.channels ?? autoChannels));
     if (streams.setAudioLanguage && a.languageCode) args.push('-metadata:s:a:0', `language=${a.languageCode}`);
   } else {
@@ -131,15 +135,16 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
 
 const clampGop = (frames: number) => Math.min(2147483647, Math.max(1, frames));
 
-// MediaConvert の scalingBehavior: DEFAULT はレターボックス（Fit with padding）、片側指定は比率維持
-export function scaleFilter(width?: number, height?: number, stretch = false): string | undefined {
+// MediaConvert の scalingBehavior: DEFAULT はレターボックス（Fit with padding）、片側指定は比率維持（四捨五入してから偶数に切り上げ）
+export function scaleFilter(width?: number, height?: number, stretch = false, sar = '1'): string | undefined {
+  let scale: string;
   if (width && height) {
-    if (stretch) return `scale=${width}:${height},setsar=1`;
-    return `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
-  }
-  if (width) return `scale=${width}:-2`;
-  if (height) return `scale=-2:${height}`;
-  return undefined;
+    scale = stretch ? `scale=${width}:${height}`
+      : `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`;
+  } else if (width) scale = `scale=${width}:ceil(round(${width}*ih/iw)/2)*2`;
+  else if (height) scale = `scale=ceil(round(${height}*iw/ih)/2)*2:${height}`;
+  else return undefined;
+  return `${scale},setsar=${sar}`;
 }
 
 // FFmpeg を実行し、-progress の out_time_us から進捗（秒）を通知する。signal の abort で SIGKILL

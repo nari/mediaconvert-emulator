@@ -131,7 +131,12 @@ function colorsOf(s: FfprobeStream) {
 }
 
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
-export const interlaced = (s: FfprobeStream) => ['tt', 'bb', 'tb', 'bt'].includes(s.field_order ?? '');
+const interlaced = (s: FfprobeStream) => ['tt', 'bb', 'tb', 'bt'].includes(s.field_order ?? '');
+// ffprobe は反時計回り、Probe は時計回りの角度（実機で確認）
+const rotationOf = (s: FfprobeStream) => {
+  const ccw = s.side_data_list?.find((d) => d.rotation)?.rotation;
+  return ccw === undefined ? undefined : (360 - Math.round(ccw)) % 360;
+};
 const chromaOf = (s: FfprobeStream) => /^yuvj?(4\d\d)p/.exec(s.pix_fmt ?? '')?.[1];
 
 // videoProperties.codecMetadata。実機で確かめた H.264 と HEVC だけ返す（docs/design.md 6.2）
@@ -145,9 +150,6 @@ function codecMetadataOf(s: FfprobeStream) {
     level: s.level && s.level > 0 ? (s.level / (h264 ? 10 : 30)).toFixed(1) : undefined,
     chromaSubsampling: chromaOf(s),
     scanType: interlaced(s) ? 'Interlaced' : 'Progressive',
-    // FFmpeg の 2 文字目は表示順を表す
-    fieldOrder: ['tt', 'bt'].includes(s.field_order ?? '') ? 'TopFieldFirst'
-      : ['bb', 'tb'].includes(s.field_order ?? '') ? 'BottomFieldFirst' : undefined,
     width: posInt(s.width),
     height: posInt(s.height),
     bitDepth: bitDepthOf(s),
@@ -240,6 +242,7 @@ export function toProbeResult(ff: Ffprobe, meta: S3ObjectMeta) {
           bitDepth: bitDepthOf(s),
           bitRate: posInt(s.bit_rate),
           frameRate: ratio(s.r_frame_rate, '/'),
+          rotation: rotationOf(s),
           sampleAspectRatio: ratio(s.sample_aspect_ratio, ':'),
           displayAspectRatio: ratio(s.display_aspect_ratio, ':'),
           ...colorsOf(s),

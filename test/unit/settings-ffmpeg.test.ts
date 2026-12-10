@@ -142,12 +142,17 @@ describe('validateCreateJob', () => {
     expect(validateCreateJob(job).info).toContainEqual(expect.stringContaining(`${key}="${value}"`));
   });
 
-  it('BASELINE profile では CABAC を拒否する', () => {
+  it('BASELINE profile は CAVLC と B フレーム数の指定が要る', () => {
     const job = consoleJob() as Record<string, any>;
     Object.assign(job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings, {
       codecProfile: 'BASELINE', entropyEncoding: 'CABAC',
     });
-    expectBadRequest(job, 'entropyEncoding=CABAC requires codecProfile MAIN or HIGH');
+    expectBadRequest(job, 'codecProfile=BASELINE requires');
+    const h = job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings;
+    h.entropyEncoding = 'CAVLC';
+    expectBadRequest(job, 'codecProfile=BASELINE requires');
+    h.numberBFramesBetweenReferenceFrames = 0;
+    expect(validateCreateJob(job).outputs[0].video!.profile).toBe('baseline');
   });
 
   it('MP4 設定は moovPlacement を実装し、既定値だけを no-op にする', () => {
@@ -245,7 +250,7 @@ describe('FFmpeg 引数の生成', () => {
       '-map', '0:0', '-map', '0:1',
       '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '4.1',
       '-b:v', '2000000', '-maxrate', '3000000', '-bufsize', '6000000',
-      '-vf', 'scale=1280:-2', '-r', '30000/1001', '-g', '60', '-bf', '2',
+      '-vf', 'scale=1280:ceil(round(1280*ih/iw)/2)*2,setsar=1', '-r', '30000/1001', '-g', '60', '-bf', '2',
       '-c:a', 'aac', '-b:a', '96000', '-ar', '48000', '-ac', '2',
       '-movflags', '+faststart', '-f', 'mp4', '-progress', 'pipe:1', '-nostats', '/tmp/out.mp4',
     ]);
@@ -282,19 +287,23 @@ describe('FFmpeg 引数の生成', () => {
       return buildArgs('/i', '/o', out, streams, 0);
     };
     expect(args().join(' ')).toContain('-metadata:s:a:0 language=jpn');
-    expect(args('und').join(' ')).toContain('language=jpn');
+    expect(args('und').join(' ')).not.toContain('language=jpn');
     expect(args('eng')).not.toContain('-metadata:s:a:0');
     const silence = resolveStreams({ streams: [ff.streams[0]], format: { duration: '2' } }, out);
     expect(buildArgs('/i', '/o', out, silence, 0).join(' ')).toContain('language=jpn');
   });
 
-  it.each([[1, undefined], [2, undefined], [3, 2], [5, 2], [6, undefined], [8, 6]])(
-    'CODING_MODE_AUTO は入力 %i ch を %s ch にする',
+  it.each([[1, 2], [2, undefined], [3, 1040], [5, 1040], [6, undefined], [8, 1040]])(
+    'CODING_MODE_AUTO は入力 %i ch を %s ch にする（1040 はエラー）',
     (channels, expected) => {
       const job = consoleJob() as Record<string, any>;
       job.settings.outputGroups[0].outputs[0].audioDescriptions[0].codecSettings.aacSettings.codingMode = 'CODING_MODE_AUTO';
       const out = validateCreateJob(job).outputs[0];
       const input = { streams: [ff.streams[0], { ...ff.streams[1], channels }] };
+      if (expected === 1040) {
+        expect(() => resolveStreams(input, out)).toThrow(expect.objectContaining({ code: 1040 }));
+        return;
+      }
       const args = buildArgs('/i', '/o', out, resolveStreams(input, out), 0);
       const index = args.indexOf('-ac');
       expect(index < 0 ? undefined : Number(args[index + 1])).toBe(expected);
@@ -313,6 +322,12 @@ describe('FFmpeg 引数の生成', () => {
       job.settings.inputs[0].audioSelectors['Audio Selector 1'] = { selectorType: 'TRACK', tracks: [track] };
       return resolveStreams(two, validateCreateJob(job).outputs[0]).audio;
     };
+    const job = consoleJob() as Record<string, any>;
+    const selector = job.settings.inputs[0].audioSelectors['Audio Selector 1'] = { selectorType: 'TRACK' } as Record<string, unknown>;
+    expect(resolveStreams(two, validateCreateJob(job).outputs[0]).audio).toBe(1);
+    delete selector.selectorType;
+    selector.tracks = [1];
+    expectBadRequest(job, 'selectorType is a required property');
     expect(select(1)).toBe(1);
     expect(select(2)).toBe(2);
     expect(() => select(3)).toThrow(expect.objectContaining({ code: 1040 }));
@@ -334,17 +349,30 @@ describe('FFmpeg 引数の生成', () => {
     const out = validateCreateJob(job).outputs[0];
     const input = { streams: [{ index: 0, codec_type: 'video', side_data_list: rotation === undefined ? [] : [{ rotation }] }, ff.streams[1]] };
     const args = buildArgs('/i', '/o', out, resolveStreams(input, out), 0);
-    expect(args[args.indexOf('-vf') + 1]).toBe([filter, 'scale=1280:-2'].filter(Boolean).join(','));
+    expect(args[args.indexOf('-vf') + 1]).toBe([filter, 'scale=1280:ceil(round(1280*ih/iw)/2)*2,setsar=1'].filter(Boolean).join(','));
     expect(args.includes('-display_rotation')).toBe(rotation !== undefined);
   });
 
-  it('インターレース入力はデインターレースする', () => {
+  it('インターレース入力を自動ではデインターレースしない', () => {
     const out = validateCreateJob(consoleJob()).outputs[0];
     const input = { streams: [{ index: 0, codec_type: 'video', field_order: 'tt' }, ff.streams[1]] };
-    expect(buildArgs('/i', '/o', out, resolveStreams(input, out), 0)).toContain('bwdif=mode=send_frame,scale=1280:-2');
+    expect(buildArgs('/i', '/o', out, resolveStreams(input, out), 0).join(' ')).not.toContain('bwdif');
   });
 
-  it('gopSizeUnits は省略時 AUTO、SECONDS は GOP の上限も合わせる', () => {
+  it('入力の画素比を引き継ぎ、90 度回すと逆数にする', () => {
+    const job = consoleJob() as Record<string, any>;
+    const input = { streams: [{ index: 0, codec_type: 'video', sample_aspect_ratio: '8:9' }, ff.streams[1]] };
+    const vf = () => {
+      const out = validateCreateJob(job).outputs[0];
+      const args = buildArgs('/i', '/o', out, resolveStreams(input, out), 0);
+      return args[args.indexOf('-vf') + 1];
+    };
+    expect(vf()).toContain('setsar=8/9');
+    job.settings.inputs[0].videoSelector = { rotate: 'DEGREES_90' };
+    expect(vf()).toContain('setsar=9/8');
+  });
+
+  it('gopSizeUnits は省略時 FRAMES、AUTO との併用と 0 は拒否、SECONDS は GOP の上限も合わせる', () => {
     const args = (h264: object) => {
       const job = consoleJob() as Record<string, any>;
       Object.assign(job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings, h264);
@@ -352,10 +380,10 @@ describe('FFmpeg 引数の生成', () => {
       const input = { streams: [{ index: 0, codec_type: 'video', r_frame_rate: '30000/1001' }, ff.streams[1]] };
       return { plan, args: buildArgs('/i', '/o', plan.outputs[0], resolveStreams(input, plan.outputs[0]), 0) };
     };
-    const auto = args({ gopSize: 2 });
-    expect(auto.args).not.toContain('-g');
-    expect(auto.plan.info).toContainEqual(expect.stringContaining('gopSize has no effect'));
-    expect(args({ gopSize: 0, gopSizeUnits: 'FRAMES' }).plan.info).toContainEqual(expect.stringContaining('gopSize=0 is accepted'));
+    expect(args({}).args).not.toContain('-g');
+    expect(args({ gopSize: 30 }).args.join(' ')).toContain('-g 30');
+    expect(() => args({ gopSize: 2, gopSizeUnits: 'AUTO' })).toThrow('set GopSizeUnits to AUTO');
+    expect(() => args({ gopSize: 0 })).toThrow('Should be greater than 0');
     const seconds = args({ gopSize: 10, gopSizeUnits: 'SECONDS' }).plan.outputs[0];
     expect(buildArgs('/i', '/o', seconds, resolveStreams(ff, seconds), 0).join(' ')).toContain('-g 2147483647');
     expect(args({ gopSize: 20, gopSizeUnits: 'SECONDS' }).args.join(' ')).toContain('-force_key_frames expr:gte(t,n_forced*20) -g 600');
@@ -370,7 +398,7 @@ describe('FFmpeg 引数の生成', () => {
     expect(scaleFilter(640, 480)).toContain('force_original_aspect_ratio=decrease');
     expect(scaleFilter(640, 480)).toContain('pad=640:480');
     expect(scaleFilter(640, 480, true)).toBe('scale=640:480,setsar=1');
-    expect(scaleFilter(undefined, 720)).toBe('scale=-2:720');
+    expect(scaleFilter(undefined, 720)).toBe('scale=ceil(round(720*iw/ih)/2)*2:720,setsar=1');
     expect(scaleFilter()).toBeUndefined();
   });
 });
