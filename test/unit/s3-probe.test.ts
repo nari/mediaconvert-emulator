@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import type { S3Client } from '@aws-sdk/client-s3';
 import { describe, expect, it } from 'vitest';
 import { download, parseS3Uri, toJobError } from '../../src/s3.ts';
-import { formatOf, toProbeResult, type Ffprobe } from '../../src/probe.ts';
+import { colorWarnings, formatOf, toInputDetails, toProbeResult, type Ffprobe } from '../../src/probe.ts';
 
 describe('parseS3Uri', () => {
   it('バケットとキーに分解する', () => {
@@ -50,6 +50,7 @@ const mp4: Ffprobe = {
   streams: [
     {
       index: 0, codec_type: 'video', codec_name: 'h264', width: 1280, height: 720, pix_fmt: 'yuv420p',
+      profile: 'Constrained Baseline', level: 31, field_order: 'progressive', color_range: 'tv', codec_tag_string: 'avc1',
       r_frame_rate: '30000/1001', sample_aspect_ratio: '1:1', display_aspect_ratio: '16:9',
       color_primaries: 'bt709', color_transfer: 'bt709', color_space: 'bt709', bit_rate: '1500000', duration: '2.002000',
       tags: { language: 'und' },
@@ -80,11 +81,17 @@ describe('toProbeResult', () => {
               sampleAspectRatio: { numerator: 1, denominator: 1 },
               displayAspectRatio: { numerator: 16, denominator: 9 },
               colorPrimaries: 'ITU_709', transferCharacteristics: 'ITU_709', matrixCoefficients: 'ITU_709',
+              codecMetadata: {
+                profile: 'Baseline', level: '3.1', chromaSubsampling: '420', scanType: 'Progressive', width: 1280, height: 720, bitDepth: 8,
+                sampleAspectRatio: { numerator: 1, denominator: 1 }, displayAspectRatio: { numerator: 16, denominator: 9 },
+                codedFrameRate: { numerator: 60000, denominator: 2002 },
+                colorPrimaries: 'ITU_709', transferCharacteristics: 'ITU_709', matrixCoefficients: 'ITU_709',
+              },
             },
           },
           {
             index: 2, codec: 'AAC', duration: 2, trackType: 'audio',
-            audioProperties: { channels: 2, channelLayout: 'stereo', sampleRate: 48000, bitRate: 128000, languageCode: 'eng' },
+            audioProperties: { channels: 2, channelLayout: 'stereo', sampleRate: 48000, bitRate: 128000, languageCode: 'eng', frameRate: { numerator: 375, denominator: 8 }, bitDepth: 16 },
           },
         ],
       },
@@ -109,6 +116,25 @@ describe('toProbeResult', () => {
   it('音声なし動画では audioTrackIndexes を返さない', () => {
     const r = toProbeResult({ ...mp4, streams: [mp4.streams![0]] }, {});
     expect(r.trackMappings).toEqual([{ videoTrackIndexes: [1] }]);
+  });
+});
+
+describe('入力の情報と警告', () => {
+  it('INPUT_INFORMATION の inputDetails を組み立てる', () => {
+    expect(toInputDetails(mp4, 's3://b/k')).toEqual([{
+      id: 1, uri: 's3://b/k',
+      video: [{ bitDepth: 8, codec: 'H_264', colorFormat: 'YUV_420', fourCC: 'avc1', frameRate: 29.97, height: 720, interlaceMode: 'PROGRESSIVE', sar: '1:1', standard: 'UNSPECIFIED', streamId: 1, width: 1280 }],
+      audio: [{ channels: 2, codec: 'AAC', language: 'ENG', sampleRate: 48000, streamId: 2 }],
+    }]);
+  });
+
+  it('色情報が欠けていれば警告コードを返す', () => {
+    const video = mp4.streams![0];
+    const codes = (patch: object) => colorWarnings({ streams: [{ ...video, ...patch }] });
+    expect(codes({})).toEqual([]);
+    expect(codes({ color_space: undefined, color_transfer: 'unknown' })).toEqual([230001]);
+    expect(codes({ color_range: undefined })).toEqual([230005]);
+    expect(colorWarnings({ streams: [mp4.streams![1]] })).toEqual([]);
   });
 });
 

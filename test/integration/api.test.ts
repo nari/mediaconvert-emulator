@@ -6,8 +6,9 @@ import type { AddressInfo } from 'node:net';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import {
   BadRequestException, CancelJobCommand, CreateJobCommand, DescribeEndpointsCommand, GetJobCommand, ListJobsCommand,
-  MediaConvertClient, NotFoundException, ProbeCommand, UnprocessableEntityException,
+  MediaConvertClient, NotFoundException, ProbeCommand,
 } from '@aws-sdk/client-mediaconvert';
+import { checkContract } from '../contract/check.ts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { FLOCI_URL, aws, ffprobe, generateFixtures, jobSettings, s3, setupBucket, waitForJob } from './helpers.ts';
 
@@ -44,7 +45,7 @@ beforeAll(async () => {
   const { start } = await import('../../src/index.ts');
   const emu = await start();
   stop = emu.stop;
-  mc = new MediaConvertClient({ ...aws, endpoint: `http://127.0.0.1:${(emu.app.server.address() as AddressInfo).port}` });
+  mc = checkContract(new MediaConvertClient({ ...aws, endpoint: `http://127.0.0.1:${(emu.app.server.address() as AddressInfo).port}` }));
 }, 60_000);
 
 afterAll(async () => {
@@ -80,8 +81,8 @@ describe('Probe', () => {
     await expect(mc.send(new ProbeCommand({ InputFiles: [{ FileUrl: `s3://${bucket}/nope.mp4` }] }))).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it('メディアでないファイルは UnprocessableEntityException', async () => {
-    await expect(mc.send(new ProbeCommand({ InputFiles: [{ FileUrl: `s3://${bucket}/inputs/broken.mp4` }] }))).rejects.toBeInstanceOf(UnprocessableEntityException);
+  it('メディアでないファイルは BadRequestException', async () => {
+    await expect(mc.send(new ProbeCommand({ InputFiles: [{ FileUrl: `s3://${bucket}/inputs/broken.mp4` }] }))).rejects.toBeInstanceOf(BadRequestException);
   });
 });
 
@@ -93,7 +94,7 @@ describe('CreateJob / GetJob', () => {
     expect(created!.Arn).toBe(`arn:aws:mediaconvert:us-east-1:000000000000:jobs/${created!.Id}`);
 
     const job = await waitForJob(mc, created!.Id!);
-    expect(job).toMatchObject({ Status: 'COMPLETE', JobPercentComplete: 100 });
+    expect(job).toMatchObject({ Status: 'COMPLETE', Priority: 0 });
     expect(job.Timing!.FinishTime).toBeInstanceOf(Date);
     expect(job.OutputGroupDetails![0].OutputDetails![0]).toMatchObject({ VideoDetails: { WidthInPx: 320, HeightInPx: 180 } });
     expect(job.Messages!.Warning).toEqual([expect.stringContaining('QVBR')]);
@@ -108,9 +109,12 @@ describe('CreateJob / GetJob', () => {
 
     const evs = eventsFor(created!.Id!);
     expect(events[0].target).toBe('AWSEvents.PutEvents');
-    expect(evs.map((e) => e.detail.status)).toEqual(['PROGRESSING', 'COMPLETE']);
-    expect(evs[1]).toMatchObject({ Source: 'aws.mediaconvert', DetailType: 'MediaConvert Job State Change', Resources: [created!.Arn] });
-    expect(evs[1].detail).toMatchObject({
+    // 色情報のない入力なので、実機と同じ 2 つの警告が出る
+    expect(evs.map((e) => e.detail.status)).toEqual(['PROGRESSING', 'INPUT_INFORMATION', 'NEW_WARNING', 'NEW_WARNING', 'COMPLETE']);
+    expect(job.Warnings).toEqual([{ Code: 230001, Count: 1 }, { Code: 230005, Count: 1 }]);
+    const complete = evs.at(-1)!;
+    expect(complete).toMatchObject({ Source: 'aws.mediaconvert', DetailType: 'MediaConvert Job State Change', Resources: [created!.Arn] });
+    expect(complete.detail).toMatchObject({
       jobId: created!.Id, userMetadata: { purpose: 'test' }, accountId: '000000000000',
       outputGroupDetails: [{ type: 'FILE_GROUP', outputDetails: [{ outputFilePaths: [`s3://${bucket}/outputs/sample_small.mp4`], videoDetails: { widthInPx: 320, heightInPx: 180 } }] }],
     });
@@ -168,11 +172,17 @@ describe('CreateJob / GetJob', () => {
     expect(Number(audio.meta.format.duration)).toBeCloseTo(2, 0);
   });
 
-  it('音声のない動画は音声を省いて COMPLETE（警告付き）', async () => {
+  it('音声のない動画には無音トラックを付けて COMPLETE（警告 240000）', async () => {
     const { Job: created } = await mc.send(new CreateJobCommand(jobSettings(bucket, 'video-only.mp4')));
     const job = await waitForJob(mc, created!.Id!);
     expect(job.Status).toBe('COMPLETE');
-    expect(job.Messages!.Warning).toEqual(expect.arrayContaining([expect.stringContaining('no audio')]));
+    expect(job.Warnings!.map((w) => w.Code)).toContain(240000);
+    const obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: 'outputs/video-only_small.mp4' }));
+    const out = path.join(fixtures.dir, 'silent.mp4');
+    await fs.writeFile(out, await obj.Body!.transformToByteArray());
+    const meta = await ffprobe(out);
+    expect(meta.streams[1]).toMatchObject({ codec_name: 'aac', channels: 2, sample_rate: '48000' });
+    expect(Number(meta.format.duration)).toBeCloseTo(1, 0);
   });
 
   it('変換できない入力は ERROR(1010) と ERROR イベント', async () => {
@@ -205,7 +215,8 @@ describe('CreateJob / GetJob', () => {
   });
 
   it('存在しないジョブは NotFoundException', async () => {
-    await expect(mc.send(new GetJobCommand({ Id: 'nope' }))).rejects.toBeInstanceOf(NotFoundException);
+    await expect(mc.send(new GetJobCommand({ Id: '1700000000000-abcdef' }))).rejects.toBeInstanceOf(NotFoundException);
+    await expect(mc.send(new GetJobCommand({ Id: 'nope' }))).rejects.toBeInstanceOf(BadRequestException);
   });
 });
 
@@ -216,12 +227,12 @@ describe('ListJobs / CancelJob / DescribeEndpoints', () => {
     expect(Jobs!.every((j) => j.Status === 'COMPLETE')).toBe(true);
   });
 
-  it('ジョブをキャンセルでき、終了済みのジョブには ConflictException', async () => {
+  it('ジョブをキャンセルでき、終了済みのジョブには何もしない', async () => {
     const { Job: created } = await mc.send(new CreateJobCommand(jobSettings(bucket, 'sample.mp4')));
     await mc.send(new CancelJobCommand({ Id: created!.Id }));
     const job = await waitForJob(mc, created!.Id!);
     expect(job.Status).toBe('CANCELED');
-    await expect(mc.send(new CancelJobCommand({ Id: created!.Id }))).rejects.toMatchObject({ name: 'ConflictException' });
+    await mc.send(new CancelJobCommand({ Id: created!.Id }));
   });
 
   it('DescribeEndpoints は自身の URL を返す', async () => {

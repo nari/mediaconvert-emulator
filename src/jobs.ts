@@ -4,10 +4,10 @@ import path from 'node:path';
 import type { S3Client } from '@aws-sdk/client-s3';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from './config.ts';
-import { badRequest, conflict, ErrorCode, JobError, notFound } from './errors.ts';
-import type { Emit } from './events.ts';
+import { badRequest, ErrorCode, JobError, notFound } from './errors.ts';
+import type { Emit, JobEvent } from './events.ts';
 import { buildArgs, resolveStreams, runFfmpeg } from './ffmpeg.ts';
-import { runFfprobe } from './probe.ts';
+import { colorWarnings, runFfprobe, toInputDetails, WARNINGS } from './probe.ts';
 import { download, upload } from './s3.ts';
 import { validateCreateJob, type Plan } from './settings.ts';
 
@@ -31,6 +31,7 @@ export type Job = {
   errorMessage?: string;
   outputGroupDetails?: { outputDetails: { durationInMs?: number; videoDetails?: { widthInPx: number; heightInPx: number } }[] }[];
   messages?: { info: string[]; warning: string[] };
+  warnings?: { code: number; count: number }[];
   [extra: string]: unknown;
 };
 
@@ -48,6 +49,12 @@ const TRANSITIONS: Record<JobStatus, JobStatus[]> = {
 export function transition(job: Job, to: JobStatus) {
   if (!TRANSITIONS[job.status].includes(to)) throw new Error(`invalid job transition ${job.status} -> ${to}`);
   job.status = to;
+}
+
+// 実機と同じ文面で enum の不正値を弾く
+function checkEnum(field: string, value: string | undefined, type: string, values: string[]) {
+  if (value === undefined || values.includes(value)) return;
+  throw badRequest(`You specified an invalid type for '${field}'. Replace the value with a ${type} (Valid values: ${values.map((v) => `'${v}'`).join(', ')}), or remove '${field}' (if optional), then resubmit your request. For more information, see the MediaConvert API reference: https://docs.aws.amazon.com/mediaconvert/latest/apireference/resources.html`);
 }
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -95,6 +102,13 @@ export class JobManager {
       clientRequestToken: token,
       timing: { submitTime: now() },
       messages: { info: plan.info, warning: plan.warnings },
+      // 実機が必ず返す既定値（リクエストで指定されたものは下で上書きする）
+      accelerationSettings: { mode: 'DISABLED' },
+      accelerationStatus: 'NOT_APPLICABLE',
+      billingTagsSource: 'JOB',
+      priority: 0,
+      shareStatus: 'NOT_SHARED',
+      statusUpdateInterval: 'SECONDS_60',
     };
     for (const k of ['priority', 'statusUpdateInterval', 'billingTagsSource', 'accelerationSettings', 'simulateReservedQueue'] as const) {
       const v = (body as Record<string, unknown>)[k];
@@ -109,17 +123,25 @@ export class JobManager {
   }
 
   get(id: string): Job {
+    return this.find(id).job;
+  }
+
+  private find(id: string): Record_ {
+    if (!/^\d{13}-\w{6}$/.test(id)) throw badRequest("You specified an invalid value for id. The resource ID must match the format '\\d{13}-\\w{6}'.");
     const rec = this.records.get(id);
-    if (!rec) throw notFound(`The job ${id} could not be found.`);
-    return rec.job;
+    if (!rec) throw notFound('The resource you specified in id was not found.');
+    return rec;
   }
 
   list(q: { maxResults?: string; nextToken?: string; order?: string; status?: string; queue?: string }) {
     const max = q.maxResults === undefined ? 20 : Number(q.maxResults);
-    if (!Number.isInteger(max) || max < 1 || max > 20) throw badRequest('maxResults must be between 1 and 20');
-    if (q.order !== undefined && q.order !== 'ASCENDING' && q.order !== 'DESCENDING') throw badRequest('order must be ASCENDING or DESCENDING');
-    const offset = q.nextToken === undefined ? 0 : Number(Buffer.from(q.nextToken, 'base64url').toString());
-    if (!Number.isInteger(offset) || offset < 0) throw badRequest('Invalid nextToken');
+    if (!Number.isInteger(max) || max < 1 || max > 20) throw badRequest(`You specified an invalid value for maxResults: '${q.maxResults}'. Valid values are from 1 to 20.`);
+    checkEnum('order', q.order, 'Order', ['ASCENDING', 'DESCENDING']);
+    checkEnum('status', q.status, 'JobStatus', Object.keys(TRANSITIONS));
+    const token = q.nextToken === undefined ? '0' : Buffer.from(q.nextToken, 'base64url').toString();
+    if (!/^\d+$/.test(token)) throw badRequest('You specified an invalid value for nextToken. Remove the nextToken field and resubmit your request.');
+
+    const offset = Number(token);
 
     let jobs = [...this.records.values()].map((r) => r.job);
     if (q.order !== 'ASCENDING') jobs.reverse(); // 既定は新しい順
@@ -130,16 +152,15 @@ export class JobManager {
     return { jobs: page, nextToken: next };
   }
 
-  async cancel(id: string) {
-    const rec = this.records.get(id);
-    if (!rec) throw notFound(`The job ${id} could not be found.`);
+  // 終了済みのジョブには何もしない（実機も 202 を返す）
+  cancel(id: string) {
+    const rec = this.find(id);
     const { job } = rec;
-    if (job.status !== 'SUBMITTED' && job.status !== 'PROGRESSING') throw conflict(`The job ${id} is ${job.status} and cannot be canceled.`);
     if (job.status === 'SUBMITTED') {
+      // 実機と同じく、実行前の取り消しではイベントを出さない
       this.queue.splice(this.queue.indexOf(id), 1);
       this.finish(rec, 'CANCELED');
-      await this.emit(job);
-    } else {
+    } else if (job.status === 'PROGRESSING') {
       rec.ctrl.abort('canceled'); // 実行中ワーカーが CANCELED に遷移させる
     }
   }
@@ -177,6 +198,7 @@ export class JobManager {
     transition(rec.job, status);
     rec.job.timing.finishTime = now();
     delete rec.job.currentPhase;
+    delete rec.job.jobPercentComplete; // 実機は終了後のジョブでは返さない
     if (err) {
       rec.job.errorCode = err.code;
       rec.job.errorMessage = err.message;
@@ -187,7 +209,7 @@ export class JobManager {
     const { job, plan } = rec;
     const signal = AbortSignal.any([rec.ctrl.signal, AbortSignal.timeout(this.config.jobTimeoutSeconds * 1000)]);
     const log = this.log.child({ jobId: job.id });
-    const outputPaths: string[][] = [];
+    const outputs: NonNullable<JobEvent['outputs']> = [];
     let dir: string | undefined;
     try {
       await this.emit(job);
@@ -198,17 +220,24 @@ export class JobManager {
       signal.throwIfAborted();
       const ff = await runFfprobe(input, signal).catch((err: unknown) => {
         if (signal.aborted) throw err;
-        throw new JobError(ErrorCode.FILE_ACCESS, `Unable to open input file [${plan.inputUri}]: Failed probe/open`);
+        throw new JobError(ErrorCode.FILE_ACCESS, `Unable to open input file [${plan.inputUri}]: [Failed probe/open: [No parser found for container]]`);
       });
       const duration = Number(ff.format?.duration) || 0;
+
+      const streams = plan.outputs.map((out) => resolveStreams(ff, out));
+      const codes = colorWarnings(ff);
+      if (streams.some((s) => s.silence)) codes.push(240000);
+      if (codes.length) job.warnings = codes.map((code) => ({ code, count: 1 }));
+      await this.emit(job, { status: 'INPUT_INFORMATION', fields: { inputDetails: toInputDetails(ff, plan.inputUri) } });
+      for (const code of codes) {
+        await this.emit(job, { status: 'NEW_WARNING', fields: { warningCode: code, warningMessage: WARNINGS[code] } });
+      }
 
       job.currentPhase = 'TRANSCODING';
       const files: string[] = [];
       for (const [i, out] of plan.outputs.entries()) {
-        const streams = resolveStreams(ff, out);
-        if (streams.warning) job.messages!.warning.push(streams.warning);
         const file = path.join(dir, `out-${i}.mp4`);
-        await runFfmpeg(buildArgs(input, file, out, streams, this.config.ffmpegThreads), signal, (sec) => {
+        await runFfmpeg(buildArgs(input, file, out, streams[i], this.config.ffmpegThreads), signal, (sec) => {
           const frac = duration > 0 ? Math.min(sec / duration, 1) : 0;
           job.jobPercentComplete = Math.min(99, Math.floor(((i + frac) / plan.outputs.length) * 100));
         });
@@ -220,9 +249,13 @@ export class JobManager {
       for (const [i, out] of plan.outputs.entries()) {
         const meta = await runFfprobe(files[i], signal);
         const v = meta.streams?.find((s) => s.codec_type === 'video');
-        const dur = Number(meta.format?.duration);
+        const dur = Number(v?.duration ?? meta.format?.duration); // 実機の durationInMs は映像の長さ
+        (outputs[out.groupIndex] ??= [])[out.outputIndex] = {
+          path: `s3://${out.destination.bucket}/${out.destination.key}`,
+          averageBitrate: Number(v?.bit_rate) || undefined,
+        };
         (details[out.groupIndex] ??= { outputDetails: [] }).outputDetails[out.outputIndex] = {
-          durationInMs: Number.isFinite(dur) ? Math.round(dur * 1000) : undefined,
+          durationInMs: Number.isFinite(dur) ? Math.floor(dur * 1000) : undefined,
           ...(v?.width && v.height ? { videoDetails: { widthInPx: v.width, heightInPx: v.height } } : {}),
         };
       }
@@ -230,12 +263,10 @@ export class JobManager {
       job.currentPhase = 'UPLOADING';
       for (const [i, out] of plan.outputs.entries()) {
         await upload(this.s3, files[i], out.destination, 'video/mp4', signal);
-        (outputPaths[out.groupIndex] ??= [])[out.outputIndex] = `s3://${out.destination.bucket}/${out.destination.key}`;
       }
 
       // すべての出力が S3 に保存されてから COMPLETE にする
       job.outputGroupDetails = details;
-      job.jobPercentComplete = 100;
       this.finish(rec, 'COMPLETE');
       log.info('job complete');
     } catch (err) {
@@ -254,6 +285,6 @@ export class JobManager {
     } finally {
       if (dir) await fs.rm(dir, { recursive: true, force: true });
     }
-    await this.emit(job, outputPaths);
+    await this.emit(job, { outputs });
   }
 }

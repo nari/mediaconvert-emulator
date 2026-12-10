@@ -1,6 +1,6 @@
 # AGENTS.md
 
-このリポジトリで作業する AI エージェント向けの手引き。利用者向けの説明は README.md、仕様の調査結果と設計判断は docs/design.md を見る。
+このリポジトリで作業する AI エージェント向けの手引き。利用者向けの説明は README.md、開発・テスト・リリースの手順は CONTRIBUTING.md、仕様の調査結果と設計判断は docs/design.md を見る。
 
 ## 概要
 
@@ -28,16 +28,18 @@ AWS Elemental MediaConvert の軽量エミュレータ。MediaConvert の REST A
 - `src/probe.ts` ffprobe の結果を Probe API の形に変換
 - `src/s3.ts` / `src/events.ts` S3 入出力と EventBridge 送信
 - `test/unit` は外部依存なし。`test/integration` は実 FFmpeg と Floci を使う
+- `test/contract` は AWS 公式の Smithy モデルの抜粋（`model.json`）と照合の仕組み。結合テストと E2E の MediaConvert クライアントは `checkContract()` を通すので、モデルと違う応答（キー名・型・enum・ステータス・エラー種別）はテストが失敗する。応答の形を変えたらここで引っかからないか確かめる
+- `test/compat` は実機とエミュレータに同じリクエストを流して比べる手動の仕組み（実機にリソースを作り、最後に削除する。実行前に人の許可を取る）
 
 ## 守ること
 
 - **推測で仕様を実装しない。** AWS の挙動は公式ドキュメント・SDK のモデルで確認し、出典を docs/design.md に残す。確認できない点は実装前に人に聞く。
 - **未対応の設定は黙って無視しない。** `settings.ts` の `ctx.keys()` で「対応」「影響なし（no-op）」「未対応」を明示し、未対応は JSON パス付きの BadRequestException にする。近似で対応するもの（QVBR → CRF など）はジョブの warning に出す。
-- **実機と違う挙動は README の Known Limitations / Compatibility Matrix に書く。**
+- **実機と違う挙動は README の「Differences from AWS」に書く。** 実機で確かめた結果は docs/design.md の 6.2 にある。
 - **セキュリティ:** 外部コマンドは `execFile` / `spawn` に引数配列で渡し、シェルを使わない。FFmpeg に渡すユーザー由来の値は検証済みの数値と enum だけにする。入力は `s3://` のみ受け付ける（HTTP 入力は SSRF 対策で拒否）。FFmpeg / ffprobe には `-protocol_whitelist file` を付ける。サイズ上限とタイムアウトを外さない。
 - **ビルド工程はない。** Node 24 の型除去で `.ts` を直接実行する。`enum` や `namespace` など型除去できない構文は使わない（tsconfig の `erasableSyntaxOnly`）。import には `.ts` 拡張子を付ける。
 - **依存は増やさない。** 標準ライブラリと既存の依存（fastify, AWS SDK v3）で済ませる。
-- コード内のコメントとドキュメントは日本語。README.md だけは英語（公開 OSS のため）。
+- コード内のコメントとドキュメントは日本語。README.md と CONTRIBUTING.md だけは英語（公開 OSS のため）。
 
 ## リリース
 

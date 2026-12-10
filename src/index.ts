@@ -8,7 +8,7 @@ export async function start(config = loadConfig()) {
   await fs.rm(config.workDir, { recursive: true, force: true });
   await fs.mkdir(config.workDir, { recursive: true });
 
-  const s3 = createS3(config.region, config.s3ForcePathStyle);
+  const s3 = createS3(config);
   const { app, jobs } = buildServer(config, s3);
 
   await app.listen({ port: config.port, host: config.host });

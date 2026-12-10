@@ -54,7 +54,7 @@ describe('JobManager', () => {
 
   beforeEach(async () => {
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mce-test-'));
-    const config = loadConfig({ WORK_DIR: tmp, MAX_CONCURRENT_JOBS: '1' });
+    const config = loadConfig({ WORK_DIR: tmp, AWS_ENDPOINT_URL: 'http://localhost:4566', MAX_CONCURRENT_JOBS: '1' });
     await fs.mkdir(config.workDir, { recursive: true });
     events = [];
     jobs = new JobManager(config, hangingS3, async (j) => { events.push(structuredClone(j)); }, silent);
@@ -68,6 +68,8 @@ describe('JobManager', () => {
     const a = jobs.create(body());
     const b = jobs.create(body());
     expect(a.status).toBe('SUBMITTED');
+    expect(a).toMatchObject({ priority: 0, statusUpdateInterval: 'SECONDS_60', accelerationSettings: { mode: 'DISABLED' } });
+    expect(jobs.create({ ...body(), priority: 5 }).priority).toBe(5);
     expect(a.arn).toBe(`arn:aws:mediaconvert:us-east-1:000000000000:jobs/${a.id}`);
     expect(jobs.get(a.id).status).toBe('PROGRESSING');
     expect(jobs.get(b.id).status).toBe('SUBMITTED');
@@ -81,21 +83,24 @@ describe('JobManager', () => {
     expect(jobs.create(body('tok-2')).id).not.toBe(a.id);
   });
 
-  it('待機中・実行中のジョブをキャンセルでき、終了済みは 409', async () => {
+  it('待機中・実行中のジョブをキャンセルでき、終了済みには何もしない', async () => {
     const a = jobs.create(body());
     const b = jobs.create(body());
     await waitFor(() => events.length === 1);
-    await jobs.cancel(b.id);
+    jobs.cancel(b.id);
     expect(jobs.get(b.id).status).toBe('CANCELED');
-    await jobs.cancel(a.id);
+    jobs.cancel(a.id);
     await waitFor(() => jobs.get(a.id).status === 'CANCELED');
-    expect(events.map((e) => `${e.id === a.id ? 'a' : 'b'}:${e.status}`)).toEqual(['a:PROGRESSING', 'b:CANCELED', 'a:CANCELED']);
-    await expect(jobs.cancel(a.id)).rejects.toMatchObject({ type: 'ConflictException', status: 409 });
-    await expect(jobs.cancel('nope')).rejects.toMatchObject({ type: 'NotFoundException' });
+    expect(events.map((e) => `${e.id === a.id ? 'a' : 'b'}:${e.status}`)).toEqual(['a:PROGRESSING', 'a:CANCELED']);
+    jobs.cancel(a.id);
+    expect(jobs.get(a.id).status).toBe('CANCELED');
+    expect(jobs.get(a.id)).not.toHaveProperty('jobPercentComplete');
+    expect(() => jobs.cancel('1700000000000-abcdef')).toThrow(expect.objectContaining({ type: 'NotFoundException' }));
+    expect(() => jobs.cancel('nope')).toThrow(expect.objectContaining({ type: 'BadRequestException' }));
   });
 
   it('タイムアウトで ERROR(1522) になる', async () => {
-    const config = loadConfig({ WORK_DIR: tmp, JOB_TIMEOUT_SECONDS: '1' });
+    const config = loadConfig({ WORK_DIR: tmp, AWS_ENDPOINT_URL: 'http://localhost:4566', JOB_TIMEOUT_SECONDS: '1' });
     const m = new JobManager(config, hangingS3, async () => {}, silent);
     const { id } = m.create(body());
     await new Promise((r) => setTimeout(r, 1500));
@@ -121,6 +126,8 @@ describe('JobManager', () => {
     expect(jobs.list({ order: 'ASCENDING' }).jobs[0].id).toBe(ids[0]);
     expect(jobs.list({ status: 'SUBMITTED' }).jobs.map((j) => j.id)).toEqual([ids[2], ids[1]]);
     expect(() => jobs.list({ maxResults: '21' })).toThrow(expect.objectContaining({ type: 'BadRequestException' }));
+    expect(() => jobs.list({ nextToken: '???' })).toThrow('invalid value for nextToken');
+    expect(() => jobs.list({ status: 'NOPE' })).toThrow('Replace the value with a JobStatus');
   });
 });
 
@@ -129,10 +136,11 @@ describe('buildDetail', () => {
     const job = {
       id: '1-abc', queue: 'arn:q', status: 'COMPLETE', userMetadata: { k: 'v' },
       outputGroupDetails: [{ outputDetails: [{ durationInMs: 2000, videoDetails: { widthInPx: 640, heightInPx: 360 } }] }],
+      warnings: [{ code: 230001, count: 1 }],
     } as unknown as Job;
-    expect(buildDetail(job, '123', [['s3://b/k.mp4']])).toMatchObject({
-      accountId: '123', queue: 'arn:q', jobId: '1-abc', status: 'COMPLETE', userMetadata: { k: 'v' },
-      outputGroupDetails: [{ type: 'FILE_GROUP', outputDetails: [{ outputFilePaths: ['s3://b/k.mp4'], durationInMs: 2000, videoDetails: { widthInPx: 640, heightInPx: 360 } }] }],
+    expect(buildDetail(job, '123', { outputs: [[{ path: 's3://b/k.mp4', averageBitrate: 1000 }]] })).toMatchObject({
+      accountId: '123', queue: 'arn:q', jobId: '1-abc', status: 'COMPLETE', userMetadata: { k: 'v' }, warnings: [{ code: 230001, count: 1 }],
+      outputGroupDetails: [{ type: 'FILE_GROUP', outputDetails: [{ outputFilePaths: ['s3://b/k.mp4'], durationInMs: 2000, videoDetails: { widthInPx: 640, heightInPx: 360, averageBitrate: 1000 } }] }],
     });
   });
 

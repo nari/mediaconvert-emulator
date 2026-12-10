@@ -6,6 +6,7 @@ import { HeadObjectCommand } from '@aws-sdk/client-s3';
 import { CreateJobCommand, MediaConvertClient, ProbeCommand } from '@aws-sdk/client-mediaconvert';
 import { EventBridgeClient, PutRuleCommand, PutTargetsCommand } from '@aws-sdk/client-eventbridge';
 import { CreateQueueCommand, GetQueueAttributesCommand, ReceiveMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
+import { checkContract } from '../contract/check.ts';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { FLOCI_URL, aws, generateFixtures, jobSettings, s3, setupBucket, waitForJob } from './helpers.ts';
 
@@ -51,7 +52,7 @@ it('アップロードから完了通知までの一連のフロー', async () =
   }));
   await eb.send(new PutTargetsCommand({ Rule: rule, Targets: [{ Id: 'sqs', Arn: Attributes!.QueueArn }] }));
 
-  const mc = new MediaConvertClient({ ...aws, endpoint: mcEndpoint });
+  const mc = checkContract(new MediaConvertClient({ ...aws, endpoint: mcEndpoint }));
   const input = `s3://${bucket}/inputs/sample.mp4`;
   const { ProbeResults } = await mc.send(new ProbeCommand({ InputFiles: [{ FileUrl: input }] }));
   expect(ProbeResults![0].Container!.Tracks).toHaveLength(2);

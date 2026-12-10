@@ -11,6 +11,11 @@ export type FfprobeStream = {
   width?: number;
   height?: number;
   pix_fmt?: string;
+  profile?: string;
+  level?: number;
+  field_order?: string;
+  color_range?: string;
+  codec_tag_string?: string;
   bits_per_raw_sample?: string;
   bits_per_sample?: number;
   r_frame_rate?: string;
@@ -113,6 +118,100 @@ const compact = <T extends object>(o: T): T =>
 // "5.1(side)" → "5.1" のように Probe の channelLayout 表記へ寄せる
 const channelLayoutOf = (v?: string) => v?.replace(/\(.*\)$/, '') || undefined;
 
+// 実機は 3 つそろっているときだけ返す
+function colorsOf(s: FfprobeStream) {
+  const colorPrimaries = COLOR_PRIMARIES[s.color_primaries ?? ''];
+  const transferCharacteristics = TRANSFER[s.color_transfer ?? ''];
+  const matrixCoefficients = MATRIX[s.color_space ?? ''];
+  return colorPrimaries && transferCharacteristics && matrixCoefficients ? { colorPrimaries, transferCharacteristics, matrixCoefficients } : {};
+}
+
+const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+const interlaced = (s: FfprobeStream) => ['tt', 'bb', 'tb', 'bt'].includes(s.field_order ?? '');
+const chromaOf = (s: FfprobeStream) => /^yuvj?(4\d\d)p/.exec(s.pix_fmt ?? '')?.[1];
+
+// videoProperties.codecMetadata。実機で確かめた H.264 と HEVC だけ返す（docs/design.md 6.2）
+function codecMetadataOf(s: FfprobeStream) {
+  const h264 = s.codec_name === 'h264';
+  if (!h264 && s.codec_name !== 'hevc') return undefined;
+  const fps = ratio(s.r_frame_rate, '/');
+  return compact({
+    // ffprobe の "Constrained Baseline" は実機では "Baseline"、HEVC の "Main 10" は "Main"
+    profile: h264 ? s.profile?.replace(/^Constrained /, '') : s.profile?.replace(/ 10$/, ''),
+    level: s.level && s.level > 0 ? (s.level / (h264 ? 10 : 30)).toFixed(1) : undefined,
+    chromaSubsampling: chromaOf(s),
+    scanType: interlaced(s) ? 'Interlaced' : 'Progressive',
+    width: posInt(s.width),
+    height: posInt(s.height),
+    bitDepth: bitDepthOf(s),
+    sampleAspectRatio: ratio(s.sample_aspect_ratio, ':'),
+    displayAspectRatio: ratio(s.display_aspect_ratio, ':'),
+    ...(h264 && {
+      // H.264 のタイミング情報はフィールド単位のため、分子・分母とも 2 倍の値になる
+      codedFrameRate: fps && { numerator: fps.numerator * 2, denominator: fps.denominator * 2 },
+      colorPrimaries: COLOR_PRIMARIES[s.color_primaries ?? ''] ?? 'UNSPECIFIED',
+      transferCharacteristics: TRANSFER[s.color_transfer ?? ''] ?? 'UNSPECIFIED',
+      matrixCoefficients: MATRIX[s.color_space ?? ''] ?? 'UNSPECIFIED',
+    }),
+  });
+}
+
+// AAC は 1 フレーム 1024 サンプル
+function aacProperties(s: FfprobeStream) {
+  const rate = posInt(s.sample_rate);
+  if (s.codec_name !== 'aac' || !rate) return {};
+  const g = gcd(rate, 1024);
+  return { frameRate: { numerator: rate / g, denominator: 1024 / g }, bitDepth: 16 };
+}
+
+// INPUT_INFORMATION イベントの inputDetails。実機で値を確かめていない項目は返さない
+export function toInputDetails(ff: Ffprobe, uri: string) {
+  const streams = ff.streams ?? [];
+  const video = streams.filter((s) => s.codec_type === 'video').map((s) => {
+    const fps = ratio(s.r_frame_rate, '/');
+    const chroma = chromaOf(s);
+    return compact({
+      bitDepth: bitDepthOf(s),
+      codec: s.codec_name === 'h264' ? 'H_264' : undefined,
+      colorFormat: chroma && `YUV_${chroma}`,
+      fourCC: s.codec_tag_string,
+      frameRate: fps && Math.round((fps.numerator / fps.denominator) * 100) / 100,
+      height: posInt(s.height),
+      interlaceMode: s.field_order === 'progressive' ? 'PROGRESSIVE' : undefined,
+      sar: s.sample_aspect_ratio,
+      standard: 'UNSPECIFIED',
+      streamId: s.index + 1,
+      width: posInt(s.width),
+    });
+  });
+  const audio = streams.filter((s) => s.codec_type === 'audio').map((s) => compact({
+    channels: posInt(s.channels),
+    codec: s.codec_name === 'aac' ? 'AAC' : undefined,
+    language: (s.tags?.language ?? 'und').toUpperCase(),
+    sampleRate: posInt(s.sample_rate),
+    streamId: s.index + 1,
+  }));
+  return [{ id: 1, uri, ...(audio.length && { audio }), ...(video.length && { video }) }];
+}
+
+// 実機が出す警告コード
+export const WARNINGS: Record<number, string> = {
+  230001: "Your input's color metadata is missing or incomplete.",
+  230005: "MediaConvert can't find color sample range metadata in your input.",
+  240000: 'MediaConvert added at least 100 milliseconds of audio silence to keep audio and video in sync.',
+};
+
+// 入力の色情報から警告コードを決める
+export function colorWarnings(ff: Ffprobe): number[] {
+  const v = ff.streams?.find((s) => s.codec_type === 'video');
+  if (!v) return [];
+  const missing = (x?: string) => !x || x === 'unknown' || x === 'unspecified';
+  const codes: number[] = [];
+  if ([v.color_primaries, v.color_transfer, v.color_space].some(missing)) codes.push(230001);
+  if (missing(v.color_range)) codes.push(230005);
+  return codes;
+}
+
 // ffprobe の結果を Probe API の ProbeResult に変換する。値が取れない項目は返さない（公式仕様）
 export function toProbeResult(ff: Ffprobe, meta: S3ObjectMeta) {
   const duration = num(ff.format?.duration);
@@ -136,9 +235,8 @@ export function toProbeResult(ff: Ffprobe, meta: S3ObjectMeta) {
           frameRate: ratio(s.r_frame_rate, '/'),
           sampleAspectRatio: ratio(s.sample_aspect_ratio, ':'),
           displayAspectRatio: ratio(s.display_aspect_ratio, ':'),
-          colorPrimaries: COLOR_PRIMARIES[s.color_primaries ?? ''],
-          transferCharacteristics: TRANSFER[s.color_transfer ?? ''],
-          matrixCoefficients: MATRIX[s.color_space ?? ''],
+          ...colorsOf(s),
+          codecMetadata: codecMetadataOf(s),
         }),
       }));
     } else if (s.codec_type === 'audio') {
@@ -153,7 +251,8 @@ export function toProbeResult(ff: Ffprobe, meta: S3ObjectMeta) {
           sampleRate: posInt(s.sample_rate),
           bitRate: posInt(s.bit_rate),
           bitDepth: posInt(s.bits_per_raw_sample) ?? posInt(s.bits_per_sample),
-          languageCode: lang && /^[a-z]{3}$/.test(lang) && lang !== 'und' ? lang : undefined,
+          languageCode: lang && /^[a-z]{3}$/.test(lang) ? lang : undefined,
+          ...aacProperties(s),
         }),
       }));
     } else if (s.codec_type === 'subtitle' || s.codec_type === 'data') {

@@ -2,7 +2,7 @@
 #   docker compose up -d
 # 他のプロジェクトからは compose.yaml に次を書くだけで取り込める（タグ部分で版を固定する）:
 #   include:
-#     - https://github.com/nari/mediaconvert-emulator.git#v0.1.1:compose.yaml
+#     - https://github.com/nari/mediaconvert-emulator.git#v0.2.0:compose.yaml
 # アプリ側は MediaConvert だけをエミュレータへ、それ以外を Floci へ向ける:
 #   AWS_ENDPOINT_URL=http://localhost:4566
 #   AWS_ENDPOINT_URL_MEDIACONVERT=http://localhost:8080
@@ -21,7 +21,6 @@ services:
     environment:
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://floci:4566
-      S3_FORCE_PATH_STYLE: "true"
       EVENTBRIDGE_ENABLED: "true"
       MAX_CONCURRENT_JOBS: "2"
       JOB_TIMEOUT_SECONDS: "600"

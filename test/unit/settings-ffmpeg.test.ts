@@ -86,8 +86,8 @@ describe('validateCreateJob', () => {
   });
 
   it.each([
-    [{ settings: {} }, 'role is required'],
-    [{ role: 'r' }, 'settings is required'],
+    [{ settings: {} }, "The 'role' field is required."],
+    [{ role: 'r' }, "The 'settings' field is required."],
     [{ role: 'r', settings: { inputs: [], outputGroups: [] } }, 'exactly one input'],
     [{ role: 'r', jobTemplate: 'tpl', settings: {} }, 'request.jobTemplate is not supported'],
   ])('不正なリクエスト %j', (body, message) => expectBadRequest(body, message));
@@ -109,7 +109,7 @@ describe('validateCreateJob', () => {
     const job = consoleJob() as Record<string, any>;
     job.settings.outputGroups[0].outputs[0].videoDescription.width = 641;
     job.settings.outputGroups[0].outputs[0].videoDescription.codecSettings.h264Settings = { rateControlMode: 'CBR' };
-    expectBadRequest(job, 'width must be an even number', 'bitrate is required when rateControlMode is CBR');
+    expectBadRequest(job, 'width must be an even number', 'You set Rate control mode to CBR');
   });
 
   it('存在しない audioSourceName は拒否する', () => {
@@ -147,23 +147,23 @@ describe('FFmpeg 引数の生成', () => {
     ]);
   });
 
-  it('音声のない入力では音声を省き、警告を返す', () => {
+  it('音声のない入力には無音トラックを付ける', () => {
     const out = validateCreateJob(consoleJob()).outputs[0];
-    const streams = resolveStreams({ streams: [{ index: 0, codec_type: 'video' }] }, out);
-    expect(streams.warning).toContain('no audio');
-    expect(buildArgs('/i', '/o', out, streams, 0)).toContain('-an');
+    const streams = resolveStreams({ streams: [{ index: 0, codec_type: 'video' }], format: { duration: '2.0' } }, out);
+    expect(streams.silence).toBe(2);
+    expect(buildArgs('/i', '/o', out, streams, 0).join(' ')).toContain('-f lavfi -t 2 -i anullsrc=r=48000:cl=stereo -map 0:0 -map 1:a');
   });
 
-  it('映像のない入力で映像出力を求めるとエラー 1020', () => {
+  it('映像のない入力で映像出力を求めるとエラー 1040', () => {
     const out = validateCreateJob(consoleJob()).outputs[0];
-    expect(() => resolveStreams({ streams: [{ index: 0, codec_type: 'audio' }] }, out)).toThrow(expect.objectContaining({ code: 1020 }));
+    expect(() => resolveStreams({ streams: [{ index: 0, codec_type: 'audio' }] }, out)).toThrow(expect.objectContaining({ code: 1040 }));
   });
 
-  it('音声トラック指定が音声でなければエラー 1021', () => {
+  it('音声トラック指定が音声でなければエラー 1040', () => {
     const job = consoleJob() as Record<string, any>;
     job.settings.inputs[0].audioSelectors['Audio Selector 1'] = { selectorType: 'TRACK', tracks: [1] };
     const out = validateCreateJob(job).outputs[0];
-    expect(() => resolveStreams(ff, out)).toThrow(expect.objectContaining({ code: 1021 }));
+    expect(() => resolveStreams(ff, out)).toThrow(expect.objectContaining({ code: 1040 }));
   });
 
   it('scalingBehavior: DEFAULT はレターボックス、STRETCH は引き伸ばし', () => {

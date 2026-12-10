@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { badRequest } from './errors.ts';
+import { badRequest, type ValidationError } from './errors.ts';
 import { parseS3Uri, type S3Location } from './s3.ts';
 
 // ジョブ設定（ワイヤ上の camelCase JSON）を検証し、FFmpeg 用の出力計画に変換する。
@@ -8,7 +8,8 @@ import { parseS3Uri, type S3Location } from './s3.ts';
 //   no-op       : 指定値なら受け付けて messages.info に記録する（コンソール書き出しの既定値対策）
 //   unsupported : 400 BadRequestException でパスを列挙する
 
-export type AudioSelector = { track?: number };
+// position は 1 始まりのセレクター番号（エラーメッセージ用）
+export type AudioSelector = { track?: number; position?: number };
 export type VideoPlan = {
   width?: number;
   height?: number;
@@ -40,6 +41,24 @@ class Ctx {
   errors: string[] = [];
   info: string[] = [];
   warnings: string[] = [];
+  validation: ValidationError[] = [];
+
+  // 実機と同じ文面の検証エラー。"settings.outputs[0].width" を JSON ポインタ "/outputs/0/width" にして報告する
+  invalid(at: string, message: string) {
+    const pointer = at.replace(/^settings/, '').replace(/[.[]/g, '/').replace(/\]/g, '');
+    this.errors.push(`${pointer}: ${message}`);
+    this.validation.push({ message, dataPath: [pointer] });
+  }
+
+  fail() {
+    return badRequest(this.errors.join('; '), this.validation.length ? this.validation : undefined);
+  }
+
+  private range(v: number, at: string, min: number, max: number): number | undefined {
+    if (v >= min && v <= max) return v;
+    this.invalid(at, v < min ? `Should be greater than or equal to ${min}` : `Should be less than or equal to ${max}`);
+    return undefined;
+  }
 
   // 未知のキー・no-op 以外の値を検出する。obj が object でなければ false
   keys(obj: unknown, at: string, supported: readonly string[], noop: NoOp = {}): obj is Obj {
@@ -61,20 +80,20 @@ class Ctx {
 
   int(v: unknown, at: string, min: number, max: number): number | undefined {
     if (v === undefined || v === null) return undefined;
-    if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) {
+    if (typeof v !== 'number' || !Number.isInteger(v)) {
       this.errors.push(`${at} must be an integer between ${min} and ${max}`);
       return undefined;
     }
-    return v;
+    return this.range(v, at, min, max);
   }
 
   num(v: unknown, at: string, min: number, max: number): number | undefined {
     if (v === undefined || v === null) return undefined;
-    if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) {
       this.errors.push(`${at} must be a number between ${min} and ${max}`);
       return undefined;
     }
-    return v;
+    return this.range(v, at, min, max);
   }
 
   oneOf<T extends string | number>(v: unknown, at: string, values: readonly T[]): T | undefined {
@@ -98,7 +117,7 @@ export function validateCreateJob(body: unknown): Plan {
   if (!ctx.keys(body, 'request', ['role', 'settings', 'clientRequestToken', 'userMetadata', 'queue'], REQUEST_NOOP)) {
     throw badRequest(ctx.errors.join('; '));
   }
-  if (typeof body.role !== 'string' || body.role === '') ctx.errors.push('role is required');
+  if (typeof body.role !== 'string' || body.role === '') ctx.errors.push("The 'role' field is required.");
   if (isObj(body.accelerationSettings) && body.accelerationSettings.mode !== 'DISABLED') {
     ctx.errors.push('accelerationSettings.mode must be DISABLED in the emulator');
   }
@@ -110,11 +129,11 @@ export function validateCreateJob(body: unknown): Plan {
   }
   if (body.queue !== undefined && typeof body.queue !== 'string') ctx.errors.push('queue must be a string');
   if (body.settings === undefined) {
-    ctx.errors.push('settings is required');
-    throw badRequest(ctx.errors.join('; '));
+    ctx.errors.push("The 'settings' field is required.");
+    throw badRequest(ctx.errors.join('; '), []);
   }
   const plan = validateSettings(body.settings, ctx);
-  if (ctx.errors.length) throw badRequest(ctx.errors.join('; '));
+  if (ctx.errors.length) throw ctx.fail();
   return plan;
 }
 
@@ -132,6 +151,10 @@ function validateSettings(settings: unknown, ctx: Ctx): Plan {
 
   // 出力グループ
   const groups = settings.outputGroups;
+  if (groups === undefined) {
+    ctx.invalid('settings', 'outputGroups is a required property');
+    return plan;
+  }
   if (!Array.isArray(groups) || groups.length === 0) {
     ctx.errors.push('settings.outputGroups must contain at least one output group');
     return plan;
@@ -177,7 +200,7 @@ function validateInput(input: unknown, ctx: Ctx, plan: Plan): Map<string, AudioS
           ctx.errors.push(`${sat}.tracks must contain exactly one track number >= 1 in the emulator`);
           continue;
         }
-        selectors.set(name, { track: tracks[0] as number });
+        selectors.set(name, { track: tracks[0] as number, position: Object.keys(input.audioSelectors).indexOf(name) + 1 });
       } else {
         selectors.set(name, {});
       }
@@ -287,7 +310,11 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
   plan.maxBitrate = ctx.int(h.maxBitrate, `${hat}.maxBitrate`, 1000, 1152000000);
   plan.bufSize = ctx.int(h.hrdBufferSize, `${hat}.hrdBufferSize`, 0, 1152000000 * 2) || undefined;
   if (mode === 'CBR' || mode === 'VBR') {
-    if (plan.bitrate === undefined) ctx.errors.push(`${hat}.bitrate is required when rateControlMode is ${mode}`);
+    if (mode === 'CBR' && (h.bitrate === undefined || h.maxBitrate !== undefined)) {
+      ctx.invalid(hat, "You set Rate control mode to CBR but the settings values for Bitrate and Max bitrate aren't compatible with CBR. When you use CBR, you must specify a value for Bitrate and you must not specify a value for Max bitrate. Adjust your job settings and then resubmit your job.");
+    } else if (h.bitrate === undefined) {
+      ctx.errors.push(`${hat}.bitrate is required when rateControlMode is ${mode}`);
+    }
     plan.cbr = mode === 'CBR';
     if (h.qvbrSettings !== undefined) ctx.errors.push(`${hat}.qvbrSettings is only valid with rateControlMode QVBR`);
   } else {

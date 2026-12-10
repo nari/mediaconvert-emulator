@@ -3,7 +3,8 @@ import { ErrorCode, JobError } from './errors.ts';
 import type { Ffprobe } from './probe.ts';
 import type { OutputPlan } from './settings.ts';
 
-export type Streams = { video?: number; audio?: number; warning?: string };
+// silence: 入力に音声がないときに作る無音トラックの長さ（秒）
+export type Streams = { video?: number; audio?: number; silence?: number };
 
 // 出力計画が使う入力ストリーム（ffprobe の絶対 index）を決める
 export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
@@ -11,6 +12,9 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
   const result: Streams = {};
   if (out.video) {
     const v = streams.find((s) => s.codec_type === 'video');
+    if (!v && !out.video.framerate) {
+      throw new JobError(ErrorCode.INVALID_SETTINGS, 'You did not specify framerate for Video description [1] and there is no input framerate to follow. To resolve: Specify framerate, and resubmit your job.');
+    }
     if (!v) throw new JobError(ErrorCode.MISSING_VIDEO, 'Your input file doesn\'t have video that the transcoder can consume.');
     result.video = v.index;
   }
@@ -20,14 +24,16 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
       // tracks は Probe の index と同じ 1 始まりのトラック番号
       const a = streams.find((s) => s.index === track - 1);
       if (a?.codec_type !== 'audio') {
-        throw new JobError(ErrorCode.MISSING_AUDIO, `No audio track [${track}] found for selector [${out.audio.selectorName}]`);
+        throw new JobError(ErrorCode.INVALID_SETTINGS, `Invalid audio track specified for audio_selector [${out.audio.selector.position}]. Audio track [${track}] not found in input container.`);
       }
       result.audio = a.index;
     } else {
       const a = streams.find((s) => s.codec_type === 'audio');
-      // 実機は 1021 エラーになりうるが、エミュレータは音声なし動画を扱いやすいよう音声を省いて警告にする
+      const duration = Number(ff.format?.duration);
+      // 実機と同じく、音声のない入力には無音トラックを付ける
       if (a) result.audio = a.index;
-      else result.warning = `Input has no audio; audio for output ${out.groupIndex}/${out.outputIndex} was omitted`;
+      else if (duration > 0) result.silence = duration;
+      else throw new JobError(ErrorCode.MISSING_AUDIO, 'The input has no audio and its duration is unknown.');
     }
   }
   return result;
@@ -37,8 +43,11 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
 // -protocol_whitelist file: 入力に仕込まれたプレイリスト等から外部 URL を読ませない（SSRF 対策）
 export function buildArgs(input: string, output: string, out: OutputPlan, streams: Streams, threads: number): string[] {
   const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-protocol_whitelist', 'file', '-i', input];
+  const silence = out.audio && streams.silence;
+  if (silence) args.push('-f', 'lavfi', '-t', String(silence), '-i', `anullsrc=r=${out.audio!.sampleRate ?? 48000}:cl=stereo`);
   if (streams.video !== undefined) args.push('-map', `0:${streams.video}`);
-  if (streams.audio !== undefined) args.push('-map', `0:${streams.audio}`);
+  if (silence) args.push('-map', '1:a');
+  else if (streams.audio !== undefined) args.push('-map', `0:${streams.audio}`);
 
   const v = out.video;
   if (v && streams.video !== undefined) {
@@ -65,7 +74,7 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
   }
 
   const a = out.audio;
-  if (a && streams.audio !== undefined) {
+  if (a && (silence || streams.audio !== undefined)) {
     args.push('-c:a', 'aac');
     if (a.bitrate) args.push('-b:a', String(a.bitrate));
     if (a.sampleRate) args.push('-ar', String(a.sampleRate));

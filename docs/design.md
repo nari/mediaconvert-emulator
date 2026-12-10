@@ -233,7 +233,7 @@
 3. **CancelJob**
    - SUBMITTED ならそのまま CANCELED にします。
    - PROGRESSING なら ffmpeg に SIGTERM を送り、5秒たっても終わらなければ SIGKILL を送ってから CANCELED にします。
-   - COMPLETE / ERROR / CANCELED のジョブには 409 ConflictException を返します。※実際の AWS が返すエラー種別は未確認です。
+   - COMPLETE / ERROR / CANCELED のジョブには 何もせず 202 を返します（実機で確認済み。6.2）。
 4. **タイムアウト**: `JOB_TIMEOUT_SECONDS` を超えたら kill し、ERROR にします。
 5. **Graceful shutdown**（SIGTERM / SIGINT）
    1. Fastify を close して、新しい受付を止めます。
@@ -295,7 +295,7 @@ ffmpeg -nostdin -hide_banner -y -i <tmp>/input
 | `channels`, `sample_rate`, `channel_layout`, `tags.language` | `audioProperties`。language は ISO 639-3 の場合だけ出す |
 | HeadObject | `metadata{eTag, fileSize, lastModified, mimeType}` |
 | 欠損値、`N/A` | フィールドごと省略する |
-| 解析できないファイル | 422 UnprocessableEntityException（使う条件は未確認。README に明記） |
+| 解析できないファイル | 400 BadRequestException（実機で確認済み。6.2） |
 
 ### 4.6 エラー応答
 
@@ -331,9 +331,7 @@ ffmpeg -nostdin -hide_banner -y -i <tmp>/input
 | HOST | 0.0.0.0 | |
 | LOG_LEVEL | info | |
 | AWS_REGION | us-east-1 | |
-| AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY | test / test | 未設定のときだけ補う |
-| AWS_ENDPOINT_URL / AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL_EVENTBRIDGE | なし | **SDK v3 が標準で解釈する**ので自前実装しない（実装時に動作確認） |
-| S3_FORCE_PATH_STYLE | true | |
+| AWS_ENDPOINT_URL / AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL_EVENTBRIDGE | なし（必須） | サービス別の指定が優先。S3 の接続先（EventBridge 有効時はその接続先も）が無ければ起動しない |
 | MAX_CONCURRENT_JOBS | 2 | |
 | JOB_TIMEOUT_SECONDS | 600 | |
 | EVENTBRIDGE_ENABLED | false | |
@@ -341,6 +339,8 @@ ffmpeg -nostdin -hide_banner -y -i <tmp>/input
 | 追加: EVENTBRIDGE_BUS_NAME | default | |
 | 追加: MAX_INPUT_FILE_SIZE_BYTES | 2GiB | |
 | 追加: FFMPEG_THREADS | 0 (auto) | |
+
+ローカル専用と割り切り、認証情報は `test` / `test` 固定、S3 はパス形式固定にしている。どちらも環境変数では変えられない。認証情報を SDK クライアントへ直接渡すので、ホストの実キーや `AWS_PROFILE` は使われない。接続先を必須にしたのは、設定し忘れたときに本物の AWS へ接続しにいかないようにするため。
 
 `EVENTBRIDGE_ENABLED` の既定値を false にしたのは、EventBridge のエミュレータが無い環境でも起動直後から動くようにするためです。
 
@@ -363,6 +363,7 @@ src/
 test/
   unit/            s3uri, probe-mapping, settings, ffmpeg-args, jobs(state)
   integration/     SDK → エミュレータ（S3 は実物の互換ストレージ、EventBridge はテスト内の HTTP スタブ）
+  contract/        Smithy モデルの抜粋と、応答をモデルと照合する仕組み（6.1）
   e2e/             生成した動画で一連のフロー
   fixtures/gen.sh  ffmpeg の lavfi（testsrc2 + sine）で動画を生成。音声なし版と破損ファイルも作る
 Dockerfile  compose.yaml  .github/workflows/{ci,release}.yml
@@ -383,6 +384,41 @@ README.md  LICENSE(MIT)  THIRD_PARTY_LICENSES  CHANGELOG.md
 
 - **EventBridge はテスト内の小さな HTTP サーバー**で受けます。特定のエミュレータに依存させないためです。PutEvents は awsJson なので、受信した body をそのまま検証できます。
 - ホストに ffmpeg が無くても動くように、`docker compose run test` でコンテナ内でテストを実行できるようにします。CI では apt で ffmpeg を入れます。
+
+### 6.1 応答がモデルと合っているかの照合 [M]
+
+SDK は未知のキーを無視し、欠けたキーも `undefined` として通すので、SDK で呼べることだけではキー名の誤りやフィールドの抜けに気付けません。そこで、結合テストと E2E で受け取る**すべての生の応答**を Smithy モデルと照合します。
+
+- `test/contract/model.json`：[M] から、実装している 6 オペレーションの出力とエラーに関係するシェイプだけを取り出したもの（約 940 シェイプ）。documentation などのトレイトは落としています。`node test/contract/update-model.ts [コミット]` で作り直します。
+- `test/contract/check.ts`：`checkContract(client)` で SDK のデシリアライザの内側にミドルウェアを差し込み、照合します。食い違いがあれば、その呼び出しを `ContractError` で失敗させます。
+- 照合する項目：成功時のステータスコード、キー名（`jsonName`）、未知のキー、`null`、型、enum の値、必須項目、`range` / `length` / `pattern`、タイムスタンプ（epoch-seconds）。エラーの場合は、`X-Amzn-Errortype` がそのオペレーションのエラーか、ステータスがそのエラーの `httpError` と一致するか、body の形が合っているか。
+- 分からないこと：モデルに書かれていないこと。たとえば、実機がどの任意フィールドを実際に返すか、エラーメッセージの文面、状態遷移のタイミングなど。これは 6.2 の実機比較で確かめます。
+
+### 6.2 実機との比較（2026-12-10 実施）
+
+`test/compat/run.sh` で同じリクエストを実機（ap-northeast-1）とエミュレータに流し、`test/compat/compare.ts` で比べました（2 回目は 55 リクエスト）。手順は CONTRIBUTING.md にあります。記録にはアカウント ID が含まれるので、リポジトリには入れていません。
+
+実機で確かめ、エミュレータを合わせた挙動:
+
+| 項目 | 実機の挙動 |
+|---|---|
+| Job の既定フィールド | `accelerationSettings: {mode: DISABLED}`、`accelerationStatus: NOT_APPLICABLE`、`billingTagsSource: JOB`、`priority: 0`、`shareStatus: NOT_SHARED`、`statusUpdateInterval: SECONDS_60` を常に返す |
+| 終了後の Job | `jobPercentComplete` を返さない。警告があれば `warnings: [{code, count}]` を返す |
+| CancelJob | 終了済みでも `202` で、状態は変わらない |
+| エラーの body | `message` のほかに `errorType`、`httpStatus`、`accountId`、`requestId`、`operation`、`settingsValidationErrorsJsonBlob`（モデル外）。範囲外の値は `/outputGroups/0/outputs/0/videoDescription/width: Should be greater than or equal to 32` の形 |
+| ID | `\d{13}-\w{6}` でなければ `400` |
+| Probe | メディアでないファイルは `400`（`422` ではない）。`videoProperties` の色情報は 3 つそろっているときだけ。`codecMetadata`、AAC の `frameRate`（サンプルレート÷1024）、`bitDepth: 16`、`languageCode: und` を返す |
+| 音声のない入力 | 無音の音声トラックを付けて COMPLETE。警告 `240000` |
+| 色情報のない入力 | 警告 `230001`（primaries / transfer / matrix のどれかがない）、`230005`（range がない） |
+| 音声トラックの指定ミス、映像のない入力 | `1040` |
+| 入力ファイルなし | `1404`。ロールに `s3:ListBucket` がないと S3 が 403 を返すので `1401` |
+| イベント | `PROGRESSING` → `INPUT_INFORMATION` → `NEW_WARNING`（警告ごと） → `COMPLETE`。`CANCELED` は変換中のキャンセルでだけ届いた（SUBMITTED 中の取り消しでは届かなかった） |
+
+合わせていない違いは README の「Differences from AWS」にあります。サンプルが少なく断定できない点:
+
+- INPUT_INFORMATION の音声 `channels` は、モノラルの入力でも 2 だった。エミュレータは実際のチャンネル数を返す。
+- VUI にだけ色情報を持つ HEVC では、Probe が色情報を返さなかった。コンテナ側の情報を見ている可能性があるが、ffprobe では区別できないので、エミュレータは返す。
+- `blackVideoDetected`、`paddingInserted`、`qvbr*` は計測していないので返さない（0 を返すと嘘になる）。
 
 ---
 
@@ -431,7 +467,7 @@ README.md  LICENSE(MIT)  THIRD_PARTY_LICENSES  CHANGELOG.md
    - **Floci は fork しません**。アプリ側で `AWS_ENDPOINT_URL_MEDIACONVERT` を指定し、MediaConvert だけこのエミュレータに向ける「設定による adapter」で組み合わせます（この変数が効くかは T2 で確認）。Floci に「MediaConvert をサイドカーへ転送する仕組み」を提案するのは Phase 2 で検討します。
 2. **決定: CRF 近似＋warning** ~~QVBR の扱い~~: CRF への近似（warning 付き）で受け付けるか、400 にするか
    - 推奨は近似です。実際のアプリは QVBR を多用するためです。
-3. **決定: 省略＋warning** ~~入力に音声が無いときの AAC 出力~~: 音声を省いて warning にするか、ERROR にするか
+3. **決定: 実機に合わせて無音トラックを付ける（6.2。当初は省略＋warning）** ~~入力に音声が無いときの AAC 出力~~: 音声を省いて warning にするか、ERROR にするか
    - 推奨は省略して warning です。
 4. **決定: 8080** ~~既定ポート~~: 8080 でよいか（LocalStack の 4566 との衝突は避けています）
 5. **決定: MIT＋GPL FFmpeg 同梱** ~~ライセンス~~: 本体 MIT ＋ GPL の FFmpeg を同梱する方針でよいか
