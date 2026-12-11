@@ -10,6 +10,7 @@ import {
 } from '@aws-sdk/client-mediaconvert';
 import { checkContract } from '../contract/check.ts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { videoPacketBytes } from '../../src/probe.ts';
 import { FLOCI_URL, aws, ffprobe, generateFixtures, jobSettings, s3, setupBucket, waitForJob } from './helpers.ts';
 
 // EventBridge PutEvents を受けるスタブ（特定のエミュレータに依存せずイベント内容を検証する）
@@ -186,6 +187,7 @@ describe('CreateJob / GetJob', () => {
         VideoDescription: { Width: 320, CodecSettings: { Codec: 'VP9', Vp9Settings: { RateControlMode: 'VBR', Bitrate: 400_000, QualityTuningLevel: 'MULTI_PASS_HQ' } } },
         AudioDescriptions: [{ CodecSettings: { Codec: 'OPUS', OpusSettings: { Bitrate: 64000, SampleRate: 48000 } } }],
       },
+      { ...base, NameModifier: '_vp9', VideoDescription: { Width: 320, CodecSettings: { Codec: 'VP9', Vp9Settings: { RateControlMode: 'VBR', Bitrate: 400_000 } } } },
     ] as never;
     const { Job: created } = await mc.send(new CreateJobCommand(req));
     const job = await waitForJob(mc, created!.Id!);
@@ -212,8 +214,26 @@ describe('CreateJob / GetJob', () => {
     expect(vp9.type).toBe('video/webm');
     expect(vp9.meta.format.format_name).toContain('webm');
     expect(vp9.meta.streams).toMatchObject([{ codec_name: 'vp9', width: 320, height: 180 }, { codec_name: 'opus', channels: 2 }]);
+    const vp9Mp4 = await fetchOutput('sample_vp9.mp4');
+    expect(vp9Mp4.type).toBe('video/mp4');
+    expect(vp9Mp4.meta.streams).toMatchObject([{ codec_name: 'vp9' }, { codec_name: 'aac' }]);
     const complete = eventsFor(created!.Id!).at(-1)!;
     expect(complete.detail.outputGroupDetails[0].outputDetails[2].videoDetails.averageBitrate).toBeGreaterThan(0);
+  });
+
+  it('VP9 の maxBitrate が bitrate より小さいと、警告のあとで ERROR(1040)', async () => {
+    const req = jobSettings(bucket, 'sample.mp4');
+    Object.assign(req.Settings.OutputGroups[0].Outputs[0].VideoDescription, {
+      CodecSettings: { Codec: 'VP9', Vp9Settings: { RateControlMode: 'VBR', Bitrate: 400_000, MaxBitrate: 200_000 } },
+    });
+    const { Job: created } = await mc.send(new CreateJobCommand(req));
+    const job = await waitForJob(mc, created!.Id!);
+    expect(job).toMatchObject({ Status: 'ERROR', ErrorCode: 1040 });
+    expect(job.Warnings!.map((w) => w.Code)).toEqual([230001, 230005]);
+  });
+
+  it('ビットレートの計測に失敗したら例外にする', async () => {
+    await expect(videoPacketBytes(path.join(fixtures.dir, 'nope.webm'))).rejects.toThrow('ffprobe exited');
   });
 
   it('音声のない動画には無音トラックを付けて COMPLETE（警告 240000）', async () => {
