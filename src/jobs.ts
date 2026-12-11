@@ -7,7 +7,7 @@ import type { Config } from './config.ts';
 import { badRequest, ErrorCode, JobError, notFound } from './errors.ts';
 import type { Emit, JobEvent } from './events.ts';
 import { buildArgs, resolveStreams, runFfmpeg } from './ffmpeg.ts';
-import { colorWarnings, runFfprobe, toInputDetails, WARNINGS } from './probe.ts';
+import { colorWarnings, runFfprobe, toInputDetails, videoPacketBytes, WARNINGS } from './probe.ts';
 import { download, upload } from './s3.ts';
 import { validateCreateJob, type Plan } from './settings.ts';
 
@@ -59,6 +59,18 @@ function checkEnum(field: string, value: string | undefined, type: string, value
 
 const now = () => Math.floor(Date.now() / 1000);
 const IDEMPOTENCY_WINDOW_MS = 60_000;
+
+// Matroska の tags.DURATION（HH:MM:SS.nnnnnnnnn）を秒にする
+export function durationTagSeconds(value?: string): number | undefined {
+  const match = /^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(value ?? '');
+  if (!match) return undefined;
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return Number.isFinite(seconds) ? seconds : undefined;
+}
+
+export function packetAverageBitrate(bytes: number, seconds: number): number | undefined {
+  return bytes >= 0 && seconds > 0 ? Math.floor(bytes * 8 / seconds) : undefined;
+}
 
 export class JobManager {
   private readonly records = new Map<string, Record_>();
@@ -242,7 +254,7 @@ export class JobManager {
       job.currentPhase = 'TRANSCODING';
       const files: string[] = [];
       for (const [i, out] of plan.outputs.entries()) {
-        const file = path.join(dir, `out-${i}.mp4`);
+        const file = path.join(dir, `out-${i}`);
         await runFfmpeg(buildArgs(input, file, out, streams[i], this.config.ffmpegThreads), signal, (sec) => {
           const frac = duration > 0 ? Math.min(sec / duration, 1) : 0;
           job.jobPercentComplete = Math.min(99, Math.floor(((i + frac) / plan.outputs.length) * 100));
@@ -255,10 +267,12 @@ export class JobManager {
       for (const [i, out] of plan.outputs.entries()) {
         const meta = await runFfprobe(files[i], signal);
         const v = meta.streams?.find((s) => s.codec_type === 'video');
-        const dur = Number(v?.duration ?? meta.format?.duration); // 実機の durationInMs は映像の長さ
+        const dur = Number(v?.duration) || durationTagSeconds(v?.tags?.DURATION) || Number(meta.format?.duration); // 実機の durationInMs は映像の長さ
+        const averageBitrate = Number(v?.bit_rate)
+          || (v && Number.isFinite(dur) ? packetAverageBitrate(await videoPacketBytes(files[i], signal), dur) : undefined);
         (outputs[out.groupIndex] ??= [])[out.outputIndex] = {
           path: `s3://${out.destination.bucket}/${out.destination.key}`,
-          averageBitrate: Number(v?.bit_rate) || undefined,
+          averageBitrate: averageBitrate || undefined,
         };
         (details[out.groupIndex] ??= { outputDetails: [] }).outputDetails[out.outputIndex] = {
           durationInMs: Number.isFinite(dur) ? Math.floor(dur * 1000) : undefined,
@@ -268,7 +282,7 @@ export class JobManager {
 
       job.currentPhase = 'UPLOADING';
       for (const [i, out] of plan.outputs.entries()) {
-        await upload(this.s3, files[i], out.destination, 'video/mp4', signal);
+        await upload(this.s3, files[i], out.destination, out.container === 'WEBM' ? 'video/webm' : 'video/mp4', signal);
       }
 
       // すべての出力が S3 に保存されてから COMPLETE にする

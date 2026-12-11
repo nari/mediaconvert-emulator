@@ -71,6 +71,8 @@ MC_ENDPOINT=http://localhost:8080 FLOCI_URL=http://localhost:4566 AWS_REGION=us-
 node test/compat/compare.ts out/aws out/emulator
 ```
 
+To run the 55 AV1 / VP9 / WebM / Opus cases, add `RECORD=codecs.ts` to each `test/compat/run.sh` command. Use the same value for both AWS and the emulator recordings.
+
 Create the test videos first with `test/compat/make-fixtures.sh fixtures/` (needs ffmpeg). Running it on AWS transcodes a few seconds of video, which costs a few cents at most. MediaConvert keeps the job history for 90 days; it cannot be deleted. The recordings contain your account ID, so do not commit them.
 
 ## Adding support for a setting

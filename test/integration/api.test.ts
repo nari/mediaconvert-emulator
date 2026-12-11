@@ -172,6 +172,50 @@ describe('CreateJob / GetJob', () => {
     expect(Number(audio.meta.format.duration)).toBeCloseTo(2, 0);
   });
 
+  it('H.264 / AV1 / VP9 の混在ジョブを変換し、Content-Type と中身が設定どおりになる', async () => {
+    const req = jobSettings(bucket, 'sample.mp4');
+    const base = req.Settings.OutputGroups[0].Outputs[0];
+    req.Settings.OutputGroups[0].Outputs = [
+      base,
+      {
+        ...base, NameModifier: '_av1',
+        VideoDescription: { Width: 320, CodecSettings: { Codec: 'AV1', Av1Settings: { RateControlMode: 'QVBR', MaxBitrate: 1_000_000, GopSize: 1, GopSizeUnits: 'SECONDS', BitDepth: 'BIT_10' } } },
+      },
+      {
+        NameModifier: '_vp9', ContainerSettings: { Container: 'WEBM' },
+        VideoDescription: { Width: 320, CodecSettings: { Codec: 'VP9', Vp9Settings: { RateControlMode: 'VBR', Bitrate: 400_000, QualityTuningLevel: 'MULTI_PASS_HQ' } } },
+        AudioDescriptions: [{ CodecSettings: { Codec: 'OPUS', OpusSettings: { Bitrate: 64000, SampleRate: 48000 } } }],
+      },
+    ] as never;
+    const { Job: created } = await mc.send(new CreateJobCommand(req));
+    const job = await waitForJob(mc, created!.Id!);
+    expect(job.Status).toBe('COMPLETE');
+    for (const d of job.OutputGroupDetails![0].OutputDetails!) {
+      expect(d.VideoDetails).toEqual({ WidthInPx: 320, HeightInPx: 180 });
+      expect(d.DurationInMs).toBeGreaterThan(1900);
+    }
+    expect(job.OutputGroupDetails![0].OutputDetails![2].DurationInMs).toBe(2000);
+
+    const fetchOutput = async (name: string) => {
+      const obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: `outputs/${name}` }));
+      const file = path.join(fixtures.dir, name);
+      await fs.writeFile(file, await obj.Body!.transformToByteArray());
+      return { type: obj.ContentType, meta: await ffprobe(file) };
+    };
+    const h264 = await fetchOutput('sample_small.mp4');
+    expect(h264.type).toBe('video/mp4');
+    expect(h264.meta.streams).toMatchObject([{ codec_name: 'h264' }, { codec_name: 'aac' }]);
+    const av1 = await fetchOutput('sample_av1.mp4');
+    expect(av1.type).toBe('video/mp4');
+    expect(av1.meta.streams).toMatchObject([{ codec_name: 'av1', pix_fmt: 'yuv420p10le' }, { codec_name: 'aac' }]);
+    const vp9 = await fetchOutput('sample_vp9.webm');
+    expect(vp9.type).toBe('video/webm');
+    expect(vp9.meta.format.format_name).toContain('webm');
+    expect(vp9.meta.streams).toMatchObject([{ codec_name: 'vp9', width: 320, height: 180 }, { codec_name: 'opus', channels: 2 }]);
+    const complete = eventsFor(created!.Id!).at(-1)!;
+    expect(complete.detail.outputGroupDetails[0].outputDetails[2].videoDetails.averageBitrate).toBeGreaterThan(0);
+  });
+
   it('音声のない動画には無音トラックを付けて COMPLETE（警告 240000）', async () => {
     const { Job: created } = await mc.send(new CreateJobCommand(jobSettings(bucket, 'video-only.mp4')));
     const job = await waitForJob(mc, created!.Id!);
