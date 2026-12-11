@@ -268,11 +268,19 @@ export class JobManager {
         const meta = await runFfprobe(files[i], signal);
         const v = meta.streams?.find((s) => s.codec_type === 'video');
         const dur = Number(v?.duration) || durationTagSeconds(v?.tags?.DURATION) || Number(meta.format?.duration); // 実機の durationInMs は映像の長さ
-        const averageBitrate = Number(v?.bit_rate)
-          || (v && Number.isFinite(dur) ? packetAverageBitrate(await videoPacketBytes(files[i], signal), dur) : undefined);
+        let averageBitrate = Number(v?.bit_rate) || undefined;
+        if (v && !averageBitrate) {
+          // WebM は bit_rate がない。計測の失敗では変換済みのジョブを失敗させない
+          const bytes = await videoPacketBytes(files[i], signal).catch((err: unknown) => {
+            signal.throwIfAborted();
+            log.warn({ err: String(err) }, 'failed to measure the video bitrate');
+            return 0;
+          });
+          averageBitrate = packetAverageBitrate(bytes, dur) || undefined;
+        }
         (outputs[out.groupIndex] ??= [])[out.outputIndex] = {
           path: `s3://${out.destination.bucket}/${out.destination.key}`,
-          averageBitrate: averageBitrate || undefined,
+          averageBitrate,
         };
         (details[out.groupIndex] ??= { outputDetails: [] }).outputDetails[out.outputIndex] = {
           durationInMs: Number.isFinite(dur) ? Math.floor(dur * 1000) : undefined,

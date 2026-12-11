@@ -201,7 +201,7 @@ Not supported: HLS, DASH, CMAF and MSS outputs, codecs other than H.264, AV1, VP
 
 ## Differences from AWS
 
-Response shapes are checked against the official AWS model in every test run. In December 2026 we also sent 55 requests to real MediaConvert, compared the responses and events, and aligned the emulator with them, down to error messages and warning codes. We also compared the 55 AV1 / VP9 / WebM / Opus cases in `test/compat/codecs.ts` with real MediaConvert in `ap-northeast-1` on December 11, 2026. These differences remain:
+Response shapes are checked against the official AWS model in every test run. In December 2026 we also sent 55 requests to real MediaConvert, compared the responses and events, and aligned the emulator with them, down to error messages and warning codes. We also compared the 56 AV1 / VP9 / WebM / Opus cases in `test/compat/codecs.ts` with real MediaConvert in `ap-northeast-1` on December 11, 2026. These differences remain:
 
 **Jobs**
 
@@ -221,6 +221,11 @@ Response shapes are checked against the official AWS model in every test run. In
 - QVBR is approximated with x264 CRF (`crf = 37 − 2 × qualityLevel`, capped at `maxBitrate`) for H.264 and SVT-AV1 CRF (`crf = 63 − 4 × qualityLevel`) for AV1, where a `maxBitrate` above 100 Mbps is treated as 100 Mbps. VP9 is encoded in a single pass whatever the `qualityTuningLevel`. Quality and bitrate differ from AWS, and no output is bit-exact.
 - AWS accepts AV1 `rateControlMode: CBR`; the emulator supports QVBR only.
 - AWS fails extremely small AV1 outputs such as 32×32 with error `1040`; the emulator transcodes them.
+- AWS fails a job with error `1040` when an AV1 `maxBitrate` is too high for the resolution. The emulator transcodes it.
+- An AV1 `slices` value that is not a power of two is rejected with a `BadRequestException`. AWS accepts the job and then fails it with error `1040`.
+- When `qvbrSettings` is omitted, the emulator assumes quality level 7. AWS picks the level itself.
+- Omitting `containerSettings` means MP4. AWS rejects the job.
+- Outputs that change the frame rate can be a little longer than on AWS (2.08 s instead of 2.00 s for a 2-second clip converted from 30 to 24 fps).
 - The only warning codes are `230001` and `230005` (missing color metadata) and `240000` (silent audio added because the input has none).
 - Each output is uploaded with a single `PutObject`, so outputs are limited to 5 GB.
 - `http://` and `https://` inputs are rejected to prevent SSRF. Use `s3://`.

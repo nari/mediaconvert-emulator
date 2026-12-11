@@ -1,4 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -46,14 +48,22 @@ export async function runFfprobe(file: string, signal?: AbortSignal): Promise<Ff
   return JSON.parse(stdout) as Ffprobe;
 }
 
-// bit_rate がない Matroska / WebM の映像パケット量を取得する。CSV はサイズだけなので、長時間動画でも十分収まる上限にする
+// 映像パケットの合計バイト数。長い動画でもメモリに溜めないよう、1 行ずつ足す
 export async function videoPacketBytes(file: string, signal?: AbortSignal): Promise<number> {
-  const { stdout } = await execFileAsync(
+  const child = spawn(
     'ffprobe',
     ['-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'v:0', '-show_entries', 'packet=size', '-of', 'csv=p=0', file],
-    { signal, maxBuffer: 256 * 1024 * 1024 },
+    { signal, stdio: ['ignore', 'pipe', 'ignore'] },
   );
-  return stdout.split(/\r?\n/).reduce((sum, line) => sum + (Number(line.trim()) || 0), 0);
+  const sum = async () => {
+    let bytes = 0;
+    // 付加データのあるパケットは "123," のように区切りが付くので、先頭の数値だけを読む
+    for await (const line of createInterface({ input: child.stdout })) bytes += Number.parseInt(line, 10) || 0;
+    return bytes;
+  };
+  const [bytes, [code]] = await Promise.all([sum(), once(child, 'close')]);
+  if (code !== 0) throw new Error(`ffprobe exited with ${code}`);
+  return bytes;
 }
 
 export type S3ObjectMeta = { eTag?: string; fileSize?: number; lastModified?: Date; mimeType?: string };
