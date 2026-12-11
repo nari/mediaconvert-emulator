@@ -110,7 +110,7 @@ Include this repository's `compose.yaml` and pin a release tag:
 
 ```yaml
 include:
-  - https://github.com/nari/mediaconvert-emulator.git#v0.4.0:compose.yaml
+  - https://github.com/nari/mediaconvert-emulator.git#v0.4.1:compose.yaml
 
 services:
   app:
