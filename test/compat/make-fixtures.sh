@@ -20,6 +20,9 @@ h264='-c:v libx264 -pix_fmt yuv420p'
   ff $(v size=640x360:rate=30:duration=1) -c:v libx265 -pix_fmt yuv420p10le -tag:v hvc1 \
     -x265-params colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:log-level=error hevc10.mp4
   ff -f lavfi -i sine=sample_rate=48000:duration=2 -c:a aac -ac 2 audio-only.m4a
+  # Opus のチャンネル数を試すためのモノラルと 5.1ch
+  ff $(v size=640x360:rate=30:duration=2) -f lavfi -i sine=sample_rate=48000:duration=2 $h264 -preset ultrafast -c:a aac -ac 1 -shortest mono.mp4
+  ff $(v size=640x360:rate=30:duration=2) -f lavfi -i sine=sample_rate=48000:duration=2 $h264 -preset ultrafast -c:a aac -ac 6 -shortest surround.mp4
   # 変換中のキャンセルを試すための長い動画
   ff $(v size=1280x720:rate=30:duration=60) -f lavfi -i sine=sample_rate=48000:duration=60 $h264 -preset ultrafast -crf 40 -c:a aac -ac 2 -shortest long.mp4
 }

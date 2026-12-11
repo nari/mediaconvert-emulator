@@ -74,7 +74,7 @@ awsx sqs set-queue-attributes --queue-url "$queue_url" --attributes "$policy"
 awsx events put-targets --rule "$name" --targets "Id=q,Arn=$queue_arn" >/dev/null
 
 echo "== record" >&2
-BUCKET=$name ROLE_ARN=$role_arn RUN_ID=$run_id OUT="$out/responses.json" node "$here/record.ts"
+BUCKET=$name ROLE_ARN=$role_arn RUN_ID=$run_id OUT="$out/responses.json" node "$here/${RECORD:-record.ts}"
 
 awsx s3 cp --quiet --recursive "s3://$name/outputs/" "$out/outputs/" # 出力ファイルも ffprobe で比べられるように残す
 

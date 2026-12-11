@@ -46,6 +46,16 @@ export async function runFfprobe(file: string, signal?: AbortSignal): Promise<Ff
   return JSON.parse(stdout) as Ffprobe;
 }
 
+// bit_rate がない Matroska / WebM の映像パケット量を取得する。CSV はサイズだけなので、長時間動画でも十分収まる上限にする
+export async function videoPacketBytes(file: string, signal?: AbortSignal): Promise<number> {
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    ['-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'v:0', '-show_entries', 'packet=size', '-of', 'csv=p=0', file],
+    { signal, maxBuffer: 256 * 1024 * 1024 },
+  );
+  return stdout.split(/\r?\n/).reduce((sum, line) => sum + (Number(line.trim()) || 0), 0);
+}
+
 export type S3ObjectMeta = { eTag?: string; fileSize?: number; lastModified?: Date; mimeType?: string };
 
 // ffprobe の codec_name → Probe API の Codec enum

@@ -11,7 +11,12 @@ import { parseS3Uri, type S3Location } from './s3.ts';
 // position は 1 始まりのセレクター番号（エラーメッセージ用）
 export type AudioSelector = { track?: number; position?: number };
 export type Rotate = (typeof ROTATE)[number];
+export type VideoCodec = keyof typeof VIDEO_SETTINGS;
+export type AudioCodec = keyof typeof AUDIO_SETTINGS;
+export type Container = keyof typeof CONTAINERS;
 export type VideoPlan = {
+  codec: VideoCodec;
+  tenBit?: boolean;
   rotate?: Rotate;
   width?: number;
   height?: number;
@@ -29,9 +34,18 @@ export type VideoPlan = {
   refs?: number;
   coder?: 'cabac' | 'cavlc';
 };
-export type AudioPlan = { selectorName: string; selector: AudioSelector; bitrate?: number; sampleRate?: number; channels?: number; autoChannels?: boolean; languageCode?: string };
-export type OutputPlan = { groupIndex: number; outputIndex: number; destination: S3Location; faststart: boolean; video?: VideoPlan; audio?: AudioPlan };
+export type AudioPlan = { codec: AudioCodec; selectorName: string; selector: AudioSelector; bitrate?: number; sampleRate?: number; channels?: number; autoChannels?: boolean; languageCode?: string };
+export type OutputPlan = { groupIndex: number; outputIndex: number; destination: S3Location; container: Container; faststart: boolean; video?: VideoPlan; audio?: AudioPlan };
 export type Plan = { inputUri: string; rotate?: Rotate; outputs: OutputPlan[]; info: string[]; warnings: string[] };
+
+// コーデックと、その設定のキー
+const VIDEO_SETTINGS = { H_264: 'h264Settings', AV1: 'av1Settings', VP9: 'vp9Settings' } as const;
+const AUDIO_SETTINGS = { AAC: 'aacSettings', OPUS: 'opusSettings' } as const;
+// コンテナに入れられるコーデック（出典は docs/design.md 6.5）
+const CONTAINERS = {
+  MP4: { extension: 'mp4', video: ['H_264', 'AV1', 'VP9'], audio: ['AAC'] },
+  WEBM: { extension: 'webm', video: ['VP9'], audio: ['OPUS'] },
+} as const satisfies Record<string, { extension: string; video: readonly VideoCodec[]; audio: readonly AudioCodec[] }>;
 
 const ROTATE = ['DEGREE_0', 'DEGREES_90', 'DEGREES_180', 'DEGREES_270', 'AUTO'] as const;
 
@@ -275,10 +289,15 @@ function validateGroup(
       }
     }
     if (out.nameModifier === '') ctx.errors.push(`${oat}.nameModifier must not be empty`);
-    let faststart = true;
-    if (out.containerSettings !== undefined && ctx.keys(out.containerSettings, `${oat}.containerSettings`, ['container', 'mp4Settings'])) {
-      ctx.oneOf(out.containerSettings.container, `${oat}.containerSettings.container`, ['MP4'] as const);
-      const mp4 = out.containerSettings.mp4Settings;
+    const containerSettings = out.containerSettings;
+    const specifiedContainer = isObj(containerSettings)
+      ? ctx.oneOf(containerSettings.container, `${oat}.containerSettings.container`, ['MP4', 'WEBM'] as const)
+      : undefined;
+    const container = specifiedContainer || 'MP4';
+    const validContainer = !isObj(containerSettings) || containerSettings.container == null || specifiedContainer !== undefined;
+    let faststart = container === 'MP4';
+    if (containerSettings !== undefined && ctx.keys(containerSettings, `${oat}.containerSettings`, container === 'MP4' ? ['container', 'mp4Settings'] : ['container'])) {
+      const mp4 = containerSettings.mp4Settings;
       if (mp4 != null && ctx.keys(mp4, `${oat}.containerSettings.mp4Settings`, ['moovPlacement'], {
         cslgAtom: ['INCLUDE', 'EXCLUDE'], cttsVersion: [0], freeSpaceBox: ['EXCLUDE'],
         audioDuration: ['DEFAULT_CODEC_DURATION'], c2paManifest: ['EXCLUDE'],
@@ -289,13 +308,19 @@ function validateGroup(
     }
     const video = out.videoDescription === undefined ? undefined : validateVideo(out.videoDescription, `${oat}.videoDescription`, ctx);
     const audio = validateAudio(out.audioDescriptions, `${oat}.audioDescriptions`, ctx, selectors);
-    if (!video && !audio) ctx.errors.push(`${oat} must have a videoDescription or audioDescriptions`);
+    if (out.videoDescription === undefined && !(out.audioDescriptions as unknown[] | undefined)?.length) ctx.errors.push(`${oat} must have a videoDescription or audioDescriptions`);
+    const allowed: { video: readonly VideoCodec[]; audio: readonly AudioCodec[] } = CONTAINERS[container];
+    if (validContainer && container === 'WEBM' && out.videoDescription === undefined) {
+      ctx.invalid(oat, 'When you set up an audio-only output, you must specify a container that MediaConvert supports for audio-only outputs. For a list of supported audio-only outputs, see https://docs.aws.amazon.com/console/mediaconvert/supported-codecs-containers-audio-only.');
+    } else if (validContainer && ((video && !allowed.video.includes(video.codec)) || (audio && !allowed.audio.includes(audio.codec)))) {
+      ctx.invalid(oat, "You specified a combination of output container and codec that isn't valid. For a list of supported codec and container combinations, see https://docs.aws.amazon.com/console/mediaconvert/reference-codecs-containers.");
+    }
 
-    const key = `${dir}${base}${(out.nameModifier as string | undefined) ?? ''}.${(out.extension as string | undefined) || 'mp4'}`;
+    const key = `${dir}${base}${(out.nameModifier as string | undefined) ?? ''}.${(out.extension as string | undefined) || CONTAINERS[container].extension}`;
     if (seen.has(`${dest.bucket}/${key}`)) ctx.errors.push(`${oat} would overwrite another output: s3://${dest.bucket}/${key}`);
     seen.add(`${dest.bucket}/${key}`);
     plan.outputs.push({
-      groupIndex: gi, outputIndex: oi, destination: { bucket: dest.bucket, key }, faststart,
+      groupIndex: gi, outputIndex: oi, destination: { bucket: dest.bucket, key }, container, faststart,
       video: video && { ...video, ...(plan.rotate && { rotate: plan.rotate }) }, audio,
     });
   });
@@ -312,6 +337,15 @@ const H264_NOOP: NoOp = {
   unregisteredSeiTimecode: ['DISABLED'], scanTypeConversionMode: ['INTERLACED', 'INTERLACED_OPTIMIZE'], dynamicSubGop: ['ADAPTIVE', 'STATIC'],
   writeMp4PackagingType: ['AVC1'], saliencyAwareEncoding: ['DISABLED', 'PREFERRED'], endOfStreamMarkers: ['INCLUDE'],
 };
+const AV1_NOOP: NoOp = {
+  adaptiveQuantization: H264_NOOP.adaptiveQuantization, fastDecode: ['DISABLED'], filmGrainSynthesis: ['DISABLED'],
+  framerateConversionAlgorithm: H264_NOOP.framerateConversionAlgorithm, numberBFramesBetweenReferenceFrames: [...Array(16).keys()],
+  sceneChangeDetect: H264_NOOP.sceneChangeDetect, slices: [1, 2, 4, 8, 16, 32],
+  spatialAdaptiveQuantization: ['DISABLED', 'ENABLED'], temporalAdaptiveQuantization: ['DISABLED', 'ENABLED'],
+};
+const VP9_NOOP: NoOp = {
+  framerateConversionAlgorithm: H264_NOOP.framerateConversionAlgorithm, parControl: ['INITIALIZE_FROM_SOURCE'],
+};
 const LEVELS = ['AUTO', 'LEVEL_1', 'LEVEL_1_1', 'LEVEL_1_2', 'LEVEL_1_3', 'LEVEL_2', 'LEVEL_2_1', 'LEVEL_2_2', 'LEVEL_3', 'LEVEL_3_1', 'LEVEL_3_2', 'LEVEL_4', 'LEVEL_4_1', 'LEVEL_4_2', 'LEVEL_5', 'LEVEL_5_1', 'LEVEL_5_2'] as const;
 
 function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined {
@@ -319,12 +353,14 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
     afdSignaling: ['NONE'], antiAlias: ['DISABLED', 'ENABLED'], colorMetadata: ['INSERT'], dropFrameTimecode: ['DISABLED', 'ENABLED'], respondToAfd: ['NONE'],
     timecodeInsertion: ['DISABLED'], chromaPositionMode: ['AUTO'], timecodeTrack: ['DISABLED'],
   })) return undefined;
-  const plan: VideoPlan = { stretch: false, cbr: false };
+  const cs = vd.codecSettings;
+  const codec = isObj(cs) ? (Object.keys(VIDEO_SETTINGS) as VideoCodec[]).find((c) => c === cs.codec) : undefined;
+  const plan: VideoPlan = { codec: codec ?? 'H_264', stretch: false, cbr: false };
   for (const [k, min, max] of [['sharpness', 0, 100], ['fixedAfd', 0, 15]] as const) {
     const value = ctx.int(vd[k], `${at}.${k}`, min, max);
     if (value !== undefined) ctx.info.push(`${at}.${k}=${value} is accepted but has no effect in the emulator`);
   }
-  // libx264 / yuv420p は偶数サイズが必要
+  // yuv420p は偶数サイズが必要
   for (const k of ['width', 'height'] as const) {
     const v = ctx.int(vd[k], `${at}.${k}`, 32, 8192);
     if (v !== undefined && v % 2 !== 0) ctx.errors.push(`${at}.${k} must be an even number in the emulator`);
@@ -332,20 +368,79 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
   }
   plan.stretch = ctx.oneOf(vd.scalingBehavior, `${at}.scalingBehavior`, ['DEFAULT', 'STRETCH_TO_OUTPUT'] as const) === 'STRETCH_TO_OUTPUT';
 
-  const cs = vd.codecSettings;
-  if (!ctx.keys(cs, `${at}.codecSettings`, ['codec', 'h264Settings'])) return plan;
-  if (cs.codec !== 'H_264') {
-    ctx.errors.push(`${at}.codecSettings.codec=${JSON.stringify(cs.codec)} is not supported by the emulator (supported: H_264)`);
-    return plan;
+  const settingsKey = VIDEO_SETTINGS[plan.codec];
+  if (!ctx.keys(cs, `${at}.codecSettings`, ['codec', settingsKey])) return undefined;
+  if (!codec) {
+    ctx.errors.push(`${at}.codecSettings.codec=${JSON.stringify(cs.codec)} is not supported by the emulator (supported: ${Object.keys(VIDEO_SETTINGS).join(', ')})`);
+    return undefined;
   }
-  const h = cs.h264Settings ?? {};
-  const hat = `${at}.codecSettings.h264Settings`;
+  const validate = { H_264: validateH264, AV1: validateAv1, VP9: validateVp9 }[codec];
+  validate(cs[settingsKey] ?? {}, `${at}.codecSettings.${settingsKey}`, ctx, plan);
+  return plan;
+}
+
+// framerateControl: SPECIFIED のときの [分子, 分母]
+function validateFramerate(s: Obj, at: string, ctx: Ctx): VideoPlan['framerate'] {
+  if (ctx.oneOf(s.framerateControl, `${at}.framerateControl`, ['INITIALIZE_FROM_SOURCE', 'SPECIFIED'] as const) !== 'SPECIFIED') return undefined;
+  const n = ctx.int(s.framerateNumerator, `${at}.framerateNumerator`, 1, 2147483647);
+  const d = ctx.int(s.framerateDenominator, `${at}.framerateDenominator`, 1, 2147483647);
+  if (n !== undefined && d !== undefined) return [n, d];
+  ctx.errors.push(`${at}.framerateNumerator and framerateDenominator are required when framerateControl is SPECIFIED`);
+  return undefined;
+}
+
+// QVBR の品質（1/3 単位に丸める）。未指定は 7
+function validateQvbrLevel(qvbr: unknown, at: string, ctx: Ctx, noop: NoOp = {}): number {
+  if (qvbr === undefined || !ctx.keys(qvbr, at, ['qvbrQualityLevel', 'qvbrQualityLevelFineTune'], noop)) return 7;
+  return Math.round(((ctx.int(qvbr.qvbrQualityLevel, `${at}.qvbrQualityLevel`, 1, 10) ?? 7)
+    + (ctx.num(qvbr.qvbrQualityLevelFineTune, `${at}.qvbrQualityLevelFineTune`, 0, 1) ?? 0)) * 3) / 3;
+}
+
+function validateAv1(s: unknown, at: string, ctx: Ctx, plan: VideoPlan) {
+  if (!ctx.keys(s, at, [
+    'rateControlMode', 'maxBitrate', 'qvbrSettings', 'gopSize', 'gopSizeUnits', 'bitDepth',
+    'framerateControl', 'framerateNumerator', 'framerateDenominator',
+  ], AV1_NOOP)) return;
+  if (s.rateControlMode == null) ctx.invalid(at, 'rateControlMode is a required property');
+  else if (s.rateControlMode !== 'QVBR') ctx.errors.push(`${at}.rateControlMode=${JSON.stringify(s.rateControlMode)} is not supported by the emulator (supported: QVBR)`);
+  plan.maxBitrate = ctx.int(s.maxBitrate, `${at}.maxBitrate`, 1000, 1152000000);
+  if (s.maxBitrate == null) ctx.invalid(at, 'maxBitrate is a required property');
+  // QVBR は SVT-AV1 の CRF で近似する（品質 1→CRF 59, 7→35, 10→23）
+  plan.crf = Math.round(63 - 4 * validateQvbrLevel(s.qvbrSettings, `${at}.qvbrSettings`, ctx));
+  ctx.warnings.push(`${at}: QVBR is approximated with SVT-AV1 CRF ${plan.crf} capped at maxBitrate`);
+  if (plan.maxBitrate && plan.maxBitrate > 100_000_000) ctx.warnings.push(`${at}: maxBitrate is capped at 100 Mbps by the emulator`);
+
+  const size = ctx.num(s.gopSize, `${at}.gopSize`, 0, Infinity);
+  const units = ctx.oneOf(s.gopSizeUnits, `${at}.gopSizeUnits`, ['FRAMES', 'SECONDS'] as const) ?? 'FRAMES';
+  if (size) plan.gop = { size, units };
+  else if (size === 0) ctx.invalid(`${at}.gopSize`, 'Should be greater than 0');
+  plan.tenBit = ctx.oneOf(s.bitDepth, `${at}.bitDepth`, ['BIT_8', 'BIT_10'] as const) === 'BIT_10';
+  plan.framerate = validateFramerate(s, at, ctx);
+}
+
+function validateVp9(s: unknown, at: string, ctx: Ctx, plan: VideoPlan) {
+  if (!ctx.keys(s, at, ['rateControlMode', 'bitrate', 'maxBitrate', 'qualityTuningLevel', 'framerateControl', 'framerateNumerator', 'framerateDenominator'], VP9_NOOP)) return;
+  if (s.rateControlMode == null) ctx.invalid(at, 'rateControlMode is a required property');
+  else ctx.oneOf(s.rateControlMode, `${at}.rateControlMode`, ['VBR'] as const);
+  plan.bitrate = ctx.int(s.bitrate, `${at}.bitrate`, 1000, 480000000);
+  if (s.bitrate == null) ctx.invalid(at, 'bitrate is a required property');
+  const max = ctx.int(s.maxBitrate, `${at}.maxBitrate`, 1000, 480000000);
+  const quality = ctx.oneOf(s.qualityTuningLevel, `${at}.qualityTuningLevel`, ['MULTI_PASS', 'MULTI_PASS_HQ'] as const);
+  // maxBitrate は MULTI_PASS（既定）のときだけ有効で、既定値は bitrate の 2 倍（Vp9Settings.MaxBitrate の仕様）
+  const ignored = quality === 'MULTI_PASS_HQ' && max !== undefined;
+  if (ignored) ctx.info.push(`${at}.maxBitrate is ignored unless qualityTuningLevel is MULTI_PASS`);
+  plan.maxBitrate = (ignored ? undefined : max) ?? (plan.bitrate && plan.bitrate * 2);
+  ctx.warnings.push(`${at}: VP9 is encoded in a single pass regardless of qualityTuningLevel`);
+  plan.framerate = validateFramerate(s, at, ctx);
+}
+
+function validateH264(h: unknown, hat: string, ctx: Ctx, plan: VideoPlan) {
   if (!ctx.keys(h, hat, [
     'rateControlMode', 'bitrate', 'maxBitrate', 'qvbrSettings', 'hrdBufferSize', 'codecProfile', 'codecLevel',
     'framerateControl', 'framerateNumerator', 'framerateDenominator', 'gopSize', 'gopSizeUnits',
     'numberBFramesBetweenReferenceFrames', 'numberReferenceFrames', 'entropyEncoding',
     'slices', 'softness', 'minIInterval', 'gopClosedCadence', 'hrdBufferInitialFillPercentage', 'hrdBufferFinalFillPercentage',
-  ], H264_NOOP)) return plan;
+  ], H264_NOOP)) return;
 
   const mode = ctx.oneOf(h.rateControlMode, `${hat}.rateControlMode`, ['CBR', 'VBR', 'QVBR'] as const) ?? 'CBR';
   plan.bitrate = ctx.int(h.bitrate, `${hat}.bitrate`, 1000, 1152000000);
@@ -367,11 +462,7 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
     if (h.qvbrSettings !== undefined) ctx.errors.push(`${hat}.qvbrSettings is only valid with rateControlMode QVBR`);
   } else {
     if (plan.maxBitrate === undefined) ctx.errors.push(`${hat}.maxBitrate is required when rateControlMode is QVBR`);
-    let level = 7;
-    if (h.qvbrSettings !== undefined && ctx.keys(h.qvbrSettings, `${hat}.qvbrSettings`, ['qvbrQualityLevel', 'qvbrQualityLevelFineTune'], { maxAverageBitrate: ANY })) {
-      level = Math.round(((ctx.int(h.qvbrSettings.qvbrQualityLevel, `${hat}.qvbrSettings.qvbrQualityLevel`, 1, 10) ?? 7)
-        + (ctx.num(h.qvbrSettings.qvbrQualityLevelFineTune, `${hat}.qvbrSettings.qvbrQualityLevelFineTune`, 0, 1) ?? 0)) * 3) / 3;
-    }
+    const level = validateQvbrLevel(h.qvbrSettings, `${hat}.qvbrSettings`, ctx, { maxAverageBitrate: ANY });
     // QVBR は x264 の CRF で近似する（品質 1→CRF 35, 7→23, 10→17）
     plan.crf = Math.round((37 - 2 * level) * 10) / 10;
     ctx.warnings.push(`${hat}: QVBR is approximated with x264 CRF ${plan.crf} capped at maxBitrate`);
@@ -385,13 +476,7 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
   const level = ctx.oneOf(h.codecLevel, `${hat}.codecLevel`, LEVELS);
   plan.level = level && level !== 'AUTO' ? level.slice(6).replace('_', '.') : undefined;
 
-  const fc = ctx.oneOf(h.framerateControl, `${hat}.framerateControl`, ['INITIALIZE_FROM_SOURCE', 'SPECIFIED'] as const);
-  if (fc === 'SPECIFIED') {
-    const n = ctx.int(h.framerateNumerator, `${hat}.framerateNumerator`, 1, 2147483647);
-    const d = ctx.int(h.framerateDenominator, `${hat}.framerateDenominator`, 1, 2147483647);
-    if (n === undefined || d === undefined) ctx.errors.push(`${hat}.framerateNumerator and framerateDenominator are required when framerateControl is SPECIFIED`);
-    else plan.framerate = [n, d];
-  }
+  plan.framerate = validateFramerate(h, hat, ctx);
 
   const gopSize = ctx.num(h.gopSize, `${hat}.gopSize`, 0, Infinity);
   const units = ctx.oneOf(h.gopSizeUnits, `${hat}.gopSizeUnits`, ['FRAMES', 'SECONDS', 'AUTO'] as const);
@@ -401,7 +486,6 @@ function validateVideo(vd: unknown, at: string, ctx: Ctx): VideoPlan | undefined
   else if (gopSize) plan.gop = { size: gopSize, units: units === 'SECONDS' ? units : 'FRAMES' };
   plan.bFrames = ctx.int(h.numberBFramesBetweenReferenceFrames, `${hat}.numberBFramesBetweenReferenceFrames`, 0, 7);
   plan.refs = ctx.int(h.numberReferenceFrames, `${hat}.numberReferenceFrames`, 1, 6);
-  return plan;
 }
 
 // 仕様の LanguageCode enum
@@ -439,17 +523,31 @@ function validateAudio(descs: unknown, at: string, ctx: Ctx, selectors: Map<stri
     }
     ctx.info.push(`${aat}: no audio selector is defined; the first audio track of the input is used`);
   }
-  const plan: AudioPlan = { selectorName, selector: selector ?? {} };
+  const cs = ad.codecSettings;
+  const codec = isObj(cs) ? (Object.keys(AUDIO_SETTINGS) as AudioCodec[]).find((c) => c === cs.codec) : undefined;
+  const plan: AudioPlan = { codec: codec ?? 'AAC', selectorName, selector: selector ?? {} };
   if (ad.customLanguageCode !== undefined && ad.customLanguageCode !== null) ctx.errors.push(`${aat}.customLanguageCode is not supported by the emulator`);
   if (ad.languageCode !== undefined && ad.languageCode !== null) {
     if (typeof ad.languageCode !== 'string' || !LANGUAGE_CODES.has(ad.languageCode)) ctx.errors.push(`${aat}.languageCode=${JSON.stringify(ad.languageCode)} is not a valid LanguageCode`);
     else plan.languageCode = ad.languageCode.toLowerCase();
   }
 
-  const cs = ad.codecSettings;
-  if (!ctx.keys(cs, `${aat}.codecSettings`, ['codec', 'aacSettings'])) return plan;
-  if (cs.codec !== 'AAC') {
-    ctx.errors.push(`${aat}.codecSettings.codec=${JSON.stringify(cs.codec)} is not supported by the emulator (supported: AAC)`);
+  if (!ctx.keys(cs, `${aat}.codecSettings`, ['codec', AUDIO_SETTINGS[plan.codec]])) return undefined;
+  if (!codec) {
+    ctx.errors.push(`${aat}.codecSettings.codec=${JSON.stringify(cs.codec)} is not supported by the emulator (supported: ${Object.keys(AUDIO_SETTINGS).join(', ')})`);
+    return undefined;
+  }
+  if (codec === 'OPUS') {
+    const o = cs.opusSettings ?? {};
+    const oat = `${aat}.codecSettings.opusSettings`;
+    if (!ctx.keys(o, oat, ['bitrate', 'channels', 'sampleRate'])) return plan;
+    const bitrate = ctx.int(o.bitrate, `${oat}.bitrate`, 32000, 192000);
+    if (bitrate !== undefined && bitrate % 8000 !== 0) ctx.invalid(`${oat}.bitrate`, 'Should be a multiple of 8000');
+    plan.bitrate = bitrate ?? 96000;
+    plan.sampleRate = ctx.oneOf(o.sampleRate, `${oat}.sampleRate`, [16000, 24000, 48000] as const) ?? 48000;
+    const channels = ctx.int(o.channels, `${oat}.channels`, 0, 2);
+    if (channels === 0) plan.autoChannels = true;
+    else plan.channels = channels ?? 2;
     return plan;
   }
   const a = cs.aacSettings ?? {};

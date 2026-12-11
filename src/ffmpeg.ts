@@ -39,8 +39,13 @@ export function resolveStreams(ff: Ffprobe, out: OutputPlan): Streams {
       throw new JobError(ErrorCode.INVALID_SETTINGS, `Invalid audio track specified for audio_selector [${out.audio.selector.position}]. Audio track [${track}] not found in input container.`);
     }
     if (a) {
-      if (out.audio.autoChannels && a.channels && ![1, 2, 6].includes(a.channels)) {
-        throw new JobError(ErrorCode.INVALID_SETTINGS, `AAC audio encoder only supports 1, 2, or 6 channel outputs, but we found [${a.channels}] channels in your input. Adjust the number of channels in this audioDescription, or apply remix settings to your audio source, and resubmit your job.`);
+      if (out.audio.autoChannels && a.channels) {
+        if (out.audio.codec === 'OPUS' && a.channels > 2) {
+          throw new JobError(ErrorCode.INVALID_SETTINGS, 'audio_description [1] OPUS audio encoder only supports 1 or 2 channel output.');
+        }
+        if (out.audio.codec === 'AAC' && ![1, 2, 6].includes(a.channels)) {
+          throw new JobError(ErrorCode.INVALID_SETTINGS, `AAC audio encoder only supports 1, 2, or 6 channel outputs, but we found [${a.channels}] channels in your input. Adjust the number of channels in this audioDescription, or apply remix settings to your audio source, and resubmit your job.`);
+        }
       }
       result.audio = a.index;
       result.audioChannels = a.channels;
@@ -68,6 +73,12 @@ function rotationOf(rotate: Rotate | undefined, metadata = 0): Streams['rotate']
 
 const ROTATE_FILTER = { 90: 'transpose=clock', 180: 'hflip,vflip', 270: 'transpose=cclock' } as const;
 
+const VIDEO_ENCODER = {
+  H_264: ['-c:v', 'libx264', '-preset', 'veryfast'],
+  AV1: ['-c:v', 'libsvtav1', '-preset', '10'],
+  VP9: ['-c:v', 'libvpx-vp9', '-deadline', 'good', '-cpu-used', '5', '-row-mt', '1'],
+} as const;
+
 // FFmpeg の引数配列を組み立てる。シェルは使わず、ユーザー由来の値は検証済みの数値と enum のみ
 // -protocol_whitelist file: 入力に仕込まれたプレイリスト等から外部 URL を読ませない（SSRF 対策）
 export function buildArgs(input: string, output: string, out: OutputPlan, streams: Streams, threads: number): string[] {
@@ -83,12 +94,17 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
 
   const v = out.video;
   if (v && streams.video !== undefined) {
-    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p');
+    if (v.codec === 'VP9' && v.bitrate && v.maxBitrate && v.maxBitrate < v.bitrate) {
+      throw new JobError(ErrorCode.INVALID_SETTINGS, 'Error initializing encoder for video target [1] [invalid vpX VBR max bitrate]');
+    }
+    args.push(...VIDEO_ENCODER[v.codec], '-pix_fmt', v.tenBit ? 'yuv420p10le' : 'yuv420p');
     if (v.profile) args.push('-profile:v', v.profile);
     if (v.level) args.push('-level:v', v.level);
     if (v.crf !== undefined) {
       args.push('-crf', String(v.crf));
-      if (v.maxBitrate) args.push('-maxrate', String(v.maxBitrate), '-bufsize', String(v.bufSize ?? v.maxBitrate * 2));
+      // SVT-AV1 の上限は 100 Mbps
+      const max = v.codec === 'AV1' && v.maxBitrate ? Math.min(v.maxBitrate, 100_000_000) : v.maxBitrate;
+      if (max) args.push('-maxrate', String(max), '-bufsize', String(v.bufSize ?? max * 2));
     } else if (v.bitrate) {
       const max = v.cbr ? v.bitrate : (v.maxBitrate ?? v.bitrate);
       args.push('-b:v', String(v.bitrate), '-maxrate', String(max), '-bufsize', String(v.bufSize ?? max * 2));
@@ -103,7 +119,7 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
     if (v.gop?.units === 'FRAMES') args.push('-g', String(clampGop(Math.round(v.gop.size))));
     if (v.gop?.units === 'SECONDS') {
       args.push('-force_key_frames', `expr:gte(t,n_forced*${v.gop.size})`);
-      // x264 の既定（250 フレーム）で途中にキーフレームが入らないよう、GOP の上限も合わせる
+      // エンコーダーの既定（x264 は 250 フレーム）で途中にキーフレームが入らないよう、GOP の上限も合わせる
       const fps = v.framerate ? v.framerate[0] / v.framerate[1] : streams.fps;
       args.push('-g', String(clampGop(fps ? Math.ceil(v.gop.size * fps) : Infinity)));
     }
@@ -116,7 +132,7 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
 
   const a = out.audio;
   if (a && (silence || streams.audio !== undefined)) {
-    args.push('-c:a', 'aac');
+    args.push('-c:a', a.codec === 'OPUS' ? 'libopus' : 'aac');
     if (a.bitrate) args.push('-b:a', String(a.bitrate));
     if (a.sampleRate) args.push('-ar', String(a.sampleRate));
     // 実機はモノラルの入力もステレオとして扱う
@@ -129,7 +145,7 @@ export function buildArgs(input: string, output: string, out: OutputPlan, stream
 
   if (threads > 0) args.push('-threads', String(threads));
   if (out.faststart) args.push('-movflags', '+faststart');
-  args.push('-f', 'mp4', '-progress', 'pipe:1', '-nostats', output);
+  args.push('-f', out.container === 'WEBM' ? 'webm' : 'mp4', '-progress', 'pipe:1', '-nostats', output);
   return args;
 }
 

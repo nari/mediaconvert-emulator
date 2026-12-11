@@ -161,7 +161,7 @@
 |---|---|
 | ◎ ほぼ忠実に再現 | 入力 1 ファイル、MP4 コンテナ、H.264（CBR/VBR の bitrate・maxBitrate）、codecProfile、codecLevel、gopSize/gopSizeUnits、B フレーム数、フレームレート（SPECIFIED）、width/height、AAC（bitrate, sampleRate, codingMode 1_0/2_0/5_1）、nameModifier、extension |
 | ○ 近似（warning を出す） | QVBR → CRF に近似、scalingBehavior（FIT / STRETCH）、qualityTuningLevel → x264 の preset |
-| × MVP では非対応（400 エラー） | 複数入力（stitching）、inputClippings、HLS / DASH / CMAF / MSS、H.265 / AV1 / VP9 / ProRes など、キャプション、DRM、HDR 変換、イメージ挿入、ノイズ除去などのプリプロセッサ、Nielsen / Kantar / ESAM、audio normalization、remix、プリセット、ジョブテンプレート、Accelerated Transcoding |
+| × MVP では非対応（400 エラー） | 複数入力（stitching）、inputClippings、HLS / DASH / CMAF / MSS、H.265 / ProRes など（AV1 / VP9 は 6.5 で対応）、キャプション、DRM、HDR 変換、イメージ挿入、ノイズ除去などのプリプロセッサ、Nielsen / Kantar / ESAM、audio normalization、remix、プリセット、ジョブテンプレート、Accelerated Transcoding |
 
 ---
 
@@ -246,7 +246,7 @@ MediaConvert のファイルグループ出力の命名規則:
 
 - `destination` が `/` で終わる場合: `<destination><入力のbasename><nameModifier>.<extension>`
 - `/` で終わらない場合: 末尾のパス要素を basename として使います。
-- extension の既定値は `mp4` です。
+- extension の既定値は、MP4 なら `mp4`、WebM なら `webm` です（`Output.Extension` の doc [M]）。
 - ※この規則は User Guide の該当ページと照合してから実装します（タスク T2）。
 
 ### 4.3 設定の扱い（「黙って無視しない」の具体化）
@@ -271,11 +271,11 @@ ffmpeg -nostdin -hide_banner -y -i <tmp>/input
   -vf scale=1280:-2                       # 片方だけ指定された場合はアスペクト比を維持
   -r 30000/1001 -g 60 -bf 2
   -c:a aac -b:a 96k -ar 48000 -ac 2
-  -movflags +faststart -threads N -progress pipe:1 <tmp>/out-0.mp4
+  -movflags +faststart -threads N -progress pipe:1 <tmp>/out-0
 ```
 
 - 引数は**配列で生成**し、ユーザー入力から作る文字列は数値と enum に限定します。
-- ファイル名はユーザー入力から作らず、`out-<index>.mp4` に固定します。
+- ファイル名はユーザー入力から作らず、`out-<index>` に固定します。
 
 **入力に音声が無い場合**
 
@@ -443,6 +443,25 @@ SDK は未知のキーを無視し、欠けたキーも `undefined` として通
 - INPUT_INFORMATION の音声 `channels` は、モノラルの入力でも 2 だった。エミュレータは実際のチャンネル数を返す。
 - VUI にだけ色情報を持つ HEVC では、Probe が色情報を返さなかった。コンテナ側の情報を見ている可能性があるが、ffprobe では区別できないので、エミュレータは返す。
 - `blackVideoDetected`、`paddingInserted`、`qvbr*` は計測していないので返さない（0 を返すと嘘になる）。
+
+### 6.5 AV1 / VP9 / WebM / Opus（2026-12-11 実装）
+
+`test/compat/codecs.ts` の 55 ケースを実機（ap-northeast-1、2026-12-11）と比較した結果です。公式の対応表と違う挙動も実機を優先しました。
+
+| 項目 | 実機で確認した挙動 |
+|---|---|
+| コンテナとコーデック | MP4 + VP9 + AAC は、[公式の対応表](https://docs.aws.amazon.com/mediaconvert/latest/ug/supported-containers-codecs-details.html)にはないが変換できる。WebM は VP9 + Opus。音声だけの WebM は `400`。不正な組み合わせは出力ごとに 1 件の `400` |
+| 必須プロパティ | AV1 の `rateControlMode` / `maxBitrate`、VP9 の `rateControlMode` / `bitrate` を省略すると、設定オブジェクトを指す `400`（`<key> is a required property`） |
+| AV1 の既定値 | `gopSize` は省略可で、FFmpeg に `-g` を渡さない。`gopSize: 0` は `gopSize: Should be greater than 0` の `400`。`bitDepth` 省略は 8 ビット |
+| AV1 の制約 | `slices: 3` は `1040`、`AV1 codec supports only slice values that are powers of 2.`。320×180 で `maxBitrate: 1152000000` は `1040`。32×32 のような極端に小さい解像度も `1040` |
+| VP9 の max bitrate | `MULTI_PASS_HQ` では `maxBitrate` を無視する。有効な `maxBitrate` が `bitrate` より小さいと CreateJob は `201`、ジョブは `1040`（`invalid vpX VBR max bitrate`） |
+| Opus | `channels` 省略は入力に関係なく 2 ch。`channels: 0` はモノラル入力を 2 ch にし、3 ch 以上の入力は `1040`（1 / 2 ch のみ対応）。`bitrate` は 8000 の倍数でなければ `400` |
+| WebM の完了情報 | `durationInMs` は映像の長さ。`averageBitrate` は映像パケットの合計バイト × 8 ÷ 映像の秒数と一致する |
+| `containerSettings` 省略 | 実機は `400`。エミュレータは既存互換のため MP4 とみなす |
+
+AV1 の `qvbrSettings` 省略時、実機の `qvbrAvgQuality` は 10 だった（H.264 も同じ）。エミュレータは品質 7 とみなす。AV1 QVBR は SVT-AV1 の CRF（`crf = 63 − 4 × 品質`）で近似し、100 Mbps を超える `maxBitrate` は FFmpeg の制約に合わせて 100 Mbps に切り下げる。`testsrc2` の 320×180 で品質 1 / 4 / 7 / 10 の映像ビットレートは、実機が 28 / 43 / 73 / 222 kbps、エミュレータが 36 / 78 / 171 / 384 kbps であり、この近似は実機のビットレートとは一致しない。
+
+実機は AV1 の CBR を受け付けるが、Issue の範囲外なのでエミュレータは未対応とする。実機で `1040` になる極端に小さい AV1 解像度は、エミュレータでは変換できる。
 
 ---
 
